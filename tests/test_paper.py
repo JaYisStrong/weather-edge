@@ -1,0 +1,756 @@
+import copy
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+
+from wedge.db import (
+    connect,
+    get_bracket_by_token,
+    get_market_by_event_id,
+    get_paper_order,
+    get_scan,
+    get_scan_row,
+    init_db,
+    insert_paper_order,
+    insert_scan_row,
+    list_brackets,
+    list_forecast_runs,
+    list_paper_orders,
+    list_scan_rows,
+)
+from wedge.forecast import parse_ensemble_payload
+from wedge.gamma import ingest_event, parse_event
+from wedge.paper import floor_scan_bucket, run_scan
+from wedge.probability import GaussianModelV1
+from wedge.rules import ParsedBracket
+from wedge.stations import STATIONS
+
+FIXTURES = Path(__file__).parent / "fixtures"
+NYC_EVENT = json.loads(
+    (FIXTURES / "gamma_event_nyc_2026-12-21.json").read_text(encoding="utf-8")
+)
+CHICAGO_EVENT = json.loads(
+    (FIXTURES / "gamma_event_chicago_2026-12-21.json").read_text(encoding="utf-8")
+)
+FORECAST_RAW = json.loads(
+    (FIXTURES / "open_meteo_klga.json").read_text(encoding="utf-8")
+)
+CLOB_SAMPLE = json.loads(
+    (FIXTURES / "clob_book_sample.json").read_text(encoding="utf-8")
+)
+
+NYC_SPEC = parse_event(copy.deepcopy(NYC_EVENT))
+TOKEN_BY_LABEL = {m.label: m.token_id_yes for m in NYC_SPEC.brackets}
+TARGET_LABEL = "48°F to 49°F"
+TARGET_TOKEN = TOKEN_BY_LABEL[TARGET_LABEL]
+FIXTURE_TOKEN = CLOB_SAMPLE["asset_id"]
+assert FIXTURE_TOKEN == TOKEN_BY_LABEL["52°F to 53°F"]
+KLGA = STATIONS["KLGA"]
+
+_SPEC_PARSED_BRACKETS = [
+    ParsedBracket(m.bracket.low, m.bracket.high, m.bracket.kind, m.bracket.unit)
+    for m in NYC_SPEC.brackets
+]
+_EXPECTED_DIST = GaussianModelV1().predict(
+    parse_ensemble_payload(
+        FORECAST_RAW, KLGA, "2026-12-21", fetched_at="2026-12-21T23:47:00Z"
+    ),
+    KLGA,
+    _SPEC_PARSED_BRACKETS,
+)
+EXPECTED_P_BY_LABEL = {
+    m.label: p for m, p in zip(NYC_SPEC.brackets, _EXPECTED_DIST.probabilities)
+}
+
+T_SCAN_1 = datetime(2026, 12, 21, 23, 47, 0, tzinfo=timezone.utc)
+T_SCAN_2 = datetime(2026, 12, 22, 0, 17, 0, tzinfo=timezone.utc)  # still Dec 21 in NYC
+
+
+@pytest.fixture()
+def conn():
+    c = connect(":memory:")
+    init_db(c)
+    yield c
+    c.close()
+
+
+# --------------------------------------------------------------------------
+# Fixture / MockTransport helpers
+# --------------------------------------------------------------------------
+
+
+def empty_book(token: str) -> dict:
+    raw = copy.deepcopy(CLOB_SAMPLE)
+    raw["asset_id"] = token
+    raw["bids"] = []
+    raw["asks"] = []
+    raw["tick_size"] = "0.01"
+    raw["min_order_size"] = "5"
+    return raw
+
+
+def qualifying_book(
+    token: str,
+    *,
+    bid: str = "0.20",
+    ask: str = "0.22",
+    bid_size: str = "10",
+    ask_size: str = "10",
+) -> dict:
+    """CLOB fixture shape with a tight, deep, in-band book around 0.20/0.22."""
+    raw = copy.deepcopy(CLOB_SAMPLE)
+    raw["asset_id"] = token
+    raw["bids"] = [{"price": bid, "size": bid_size}]
+    raw["asks"] = [{"price": ask, "size": ask_size}]
+    raw["tick_size"] = "0.01"
+    raw["min_order_size"] = "5"
+    return raw
+
+
+def make_state(
+    events: list[dict] | None = None, books: dict | None = None
+) -> dict:
+    merged_books = {FIXTURE_TOKEN: copy.deepcopy(CLOB_SAMPLE)}
+    if books:
+        merged_books.update(books)
+    return {
+        "gamma_events": events if events is not None else [copy.deepcopy(NYC_EVENT)],
+        "books": merged_books,
+        "gamma_calls": 0,
+        "forecast_calls": 0,
+        "clob_calls": [],
+        "requests": [],
+    }
+
+
+def make_transport(state: dict) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        state["requests"].append((host, path, dict(request.url.params)))
+
+        if host == "gamma-api.polymarket.com" and path == "/events":
+            state["gamma_calls"] += 1
+            return httpx.Response(200, json=copy.deepcopy(state["gamma_events"]))
+
+        if host == "ensemble-api.open-meteo.com" and path == "/v1/ensemble":
+            state["forecast_calls"] += 1
+            payload = copy.deepcopy(FORECAST_RAW)
+            payload["timezone"] = request.url.params.get("timezone", payload["timezone"])
+            return httpx.Response(200, json=payload)
+
+        if host == "clob.polymarket.com" and path == "/book":
+            token = request.url.params.get("token_id")
+            state["clob_calls"].append(token)
+            entry = state["books"].get(token)
+            if callable(entry):
+                entry = entry(request)
+            if entry is None:
+                entry = empty_book(token)
+            if isinstance(entry, httpx.Response):
+                return entry
+            return httpx.Response(200, json=copy.deepcopy(entry))
+
+        return httpx.Response(404, json={"error": "unexpected route", "url": str(request.url)})
+
+    return httpx.MockTransport(handler)
+
+
+def run_scan_mocked(conn, state: dict, now: datetime, **kwargs):
+    return run_scan(
+        conn,
+        now=now,
+        transport=make_transport(state),
+        sleep=lambda _seconds: None,
+        max_retries=0,
+        backoff_base=0.0,
+        **kwargs,
+    )
+
+
+def ingest_market_fixture(conn, path_or_event):
+    raw = (
+        json.loads(path_or_event.read_text(encoding="utf-8"))
+        if isinstance(path_or_event, Path)
+        else path_or_event
+    )
+    result = ingest_event(conn, raw)
+    market = get_market_by_event_id(conn, result.event_id)
+    assert market is not None
+    return market, list_brackets(conn, market.id)
+
+
+def seed_order(
+    conn,
+    *,
+    market_id: int,
+    bracket_id: int,
+    limit_price: Decimal,
+    shares: Decimal,
+    status: str = "filled",
+    bucket: str = "2026-12-21T22:30:00Z",
+    scanned_at: str = "2026-12-21T22:30:00Z",
+) -> int:
+    scan_id = get_or_create_scan_for_seed(conn, market_id, bucket, scanned_at)
+    row_id = insert_scan_row(
+        conn,
+        scan_id=scan_id,
+        bracket_id=bracket_id,
+        p_model=0.5,
+        best_bid=Decimal("0.20"),
+        best_ask=Decimal("0.22"),
+        mid=Decimal("0.21"),
+        spread=Decimal("0.02"),
+        depth_at_bid=Decimal("10"),
+        qualifies=True,
+    )
+    return insert_paper_order(
+        conn,
+        scan_row_id=row_id,
+        limit_price=limit_price,
+        shares=shares,
+        status=status,
+        created_at=scanned_at,
+        filled_at=scanned_at if status == "filled" else None,
+        fill_basis="seed" if status == "filled" else None,
+    )
+
+
+def get_or_create_scan_for_seed(conn, market_id, bucket, scanned_at) -> int:
+    from wedge.db import get_or_create_scan
+
+    return get_or_create_scan(
+        conn, market_id=market_id, scan_bucket=bucket, scanned_at=scanned_at
+    )
+
+
+def scan_rows_by_label(conn, scan_id: int) -> dict:
+    labels = {
+        b.id: b.label for b in list_brackets(conn, _market_id_for_scan(conn, scan_id))
+    }
+    return {labels[row.bracket_id]: row for row in list_scan_rows(conn, scan_id)}
+
+
+def _market_id_for_scan(conn, scan_id: int) -> int:
+    row = conn.execute("SELECT market_id FROM scans WHERE id = ?", (scan_id,)).fetchone()
+    return int(row[0])
+
+
+# --------------------------------------------------------------------------
+# Scan bucket flooring
+# --------------------------------------------------------------------------
+
+
+def test_floor_scan_bucket_default_thirty_minutes_utc():
+    assert (
+        floor_scan_bucket(datetime(2026, 12, 21, 23, 47, 15, 999999, tzinfo=timezone.utc))
+        == "2026-12-21T23:30:00Z"
+    )
+    assert (
+        floor_scan_bucket(datetime(2026, 12, 21, 23, 30, 0, tzinfo=timezone.utc))
+        == "2026-12-21T23:30:00Z"
+    )
+    assert (
+        floor_scan_bucket(datetime(2026, 12, 21, 23, 29, 59, tzinfo=timezone.utc))
+        == "2026-12-21T23:00:00Z"
+    )
+
+
+def test_floor_scan_bucket_custom_interval_and_timezone_conversion():
+    assert (
+        floor_scan_bucket(
+            datetime(2026, 12, 21, 23, 47, tzinfo=timezone.utc), interval_minutes=15
+        )
+        == "2026-12-21T23:45:00Z"
+    )
+    assert (
+        floor_scan_bucket(
+            datetime(2026, 12, 21, 23, 47, tzinfo=timezone.utc), interval_minutes=60
+        )
+        == "2026-12-21T23:00:00Z"
+    )
+    # 01:47+02:00 == 23:47Z previous day -> 23:30Z
+    tz_plus_two = timezone(timedelta(hours=2))
+    assert (
+        floor_scan_bucket(datetime(2026, 12, 22, 1, 47, tzinfo=tz_plus_two))
+        == "2026-12-21T23:30:00Z"
+    )
+    # ISO-8601 string accepted
+    assert floor_scan_bucket("2026-12-21T23:47:00Z") == "2026-12-21T23:30:00Z"
+
+
+@pytest.mark.parametrize("bad_interval", [0, -1, -30])
+def test_floor_scan_bucket_rejects_non_positive_interval(bad_interval):
+    with pytest.raises(ValueError):
+        floor_scan_bucket(datetime(2026, 12, 21, 23, 47, tzinfo=timezone.utc), bad_interval)
+
+
+# --------------------------------------------------------------------------
+# Full end-to-end scan
+# --------------------------------------------------------------------------
+
+
+def test_full_scan_end_to_end_logs_all_brackets_and_orders_only_qualifiers(conn):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+
+    summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.scan_bucket == "2026-12-21T23:30:00Z"
+    assert summary.scanned_at == "2026-12-21T23:47:00Z"
+    assert summary.markets_seen == 1
+    assert summary.markets_scanned == 1
+    assert summary.markets_skipped_resolution == 0
+    assert summary.markets_skipped_idempotent == 0
+    assert summary.markets_failed == 0
+    assert summary.brackets_logged == 11
+    assert summary.brackets_qualified == 1
+    assert summary.fills_updated == 0
+    assert summary.new_orders_placed == 1
+
+    # HTTP call shape: Gamma once, ensemble once, CLOB once for every bracket.
+    assert state["gamma_calls"] == 1
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 11
+    assert set(state["clob_calls"]) == set(TOKEN_BY_LABEL.values())
+
+    market = get_market_by_event_id(conn, "1585808")
+    assert market is not None
+    scan = get_scan(conn, market_id=market.id, scan_bucket="2026-12-21T23:30:00Z")
+    assert scan is not None and scan.scanned_at == "2026-12-21T23:47:00Z"
+
+    rows = list_scan_rows(conn, scan.id)
+    assert len(rows) == 11
+    brackets = list_brackets(conn, market.id)
+    assert {r.bracket_id for r in rows} == {b.id for b in brackets}
+    assert all(r.reason_rejected is not None for r in rows if not r.qualifies)
+    assert all(r.reason_rejected is None for r in rows if r.qualifies)
+
+    by_label = scan_rows_by_label(conn, scan.id)
+    target_row = by_label[TARGET_LABEL]
+    assert target_row.qualifies is True
+    assert target_row.p_model == pytest.approx(EXPECTED_P_BY_LABEL[TARGET_LABEL])
+    assert target_row.best_bid == Decimal("0.20")
+    assert target_row.best_ask == Decimal("0.22")
+    assert target_row.mid == Decimal("0.21")
+    assert target_row.spread == Decimal("0.02")
+    assert target_row.depth_at_bid == Decimal("10")
+
+    # 52-53°F bracket uses the exact saved live CLOB fixture: 0.73/0.82 spread 0.09
+    fixture_row = by_label["52°F to 53°F"]
+    assert fixture_row.qualifies is False
+    assert fixture_row.reason_rejected == "spread_too_wide"
+    assert fixture_row.best_bid == Decimal("0.73")
+    assert fixture_row.best_ask == Decimal("0.82")
+    assert fixture_row.depth_at_bid == Decimal("5")
+
+    # all non-target brackets returned empty books in this mock
+    assert by_label["37°F or below"].reason_rejected == "empty_book"
+
+    # Only the qualifying bracket has a paper order.
+    orders = conn.execute("SELECT id FROM paper_orders ORDER BY id").fetchall()
+    assert len(orders) == 1
+    target_orders = list_paper_orders(conn, target_row.id)
+    assert len(target_orders) == 1
+    order = target_orders[0]
+    assert order.limit_price == Decimal("0.21")
+    assert order.shares == Decimal("5")  # ceil($1.00 / 0.21) == 5, min 5
+    assert order.status == "open"
+    assert order.created_at == "2026-12-21T23:47:00Z"
+    assert order.filled_at is None and order.fill_basis is None
+    for row in rows:
+        if row.id != target_row.id:
+            assert list_paper_orders(conn, row.id) == []
+
+    runs = list_forecast_runs(conn, scan.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.market_id == market.id
+    assert run.fetched_at == "2026-12-21T23:47:00Z"
+    assert run.model_run_time is None
+    assert run.mu == pytest.approx(_EXPECTED_DIST.mu)
+    assert run.sigma_ens == pytest.approx(_EXPECTED_DIST.sigma_ens)
+    assert run.sigma_final == pytest.approx(_EXPECTED_DIST.sigma_final)
+    assert run.n_ecmwf == 50
+    assert run.n_gfs == 30
+
+
+# --------------------------------------------------------------------------
+# Idempotency in the same scan bucket
+# --------------------------------------------------------------------------
+
+
+def test_repeated_scan_same_bucket_is_fully_idempotent(conn):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+
+    first = run_scan_mocked(conn, state, T_SCAN_1)
+    assert first.new_orders_placed == 1
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 11
+
+    counts_before = {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in ("markets", "brackets", "scans", "forecast_runs", "scan_rows", "paper_orders")
+    }
+
+    # 23:58 is still inside the same 23:30 UTC scan bucket.
+    second = run_scan_mocked(
+        conn, state, datetime(2026, 12, 21, 23, 58, 0, tzinfo=timezone.utc)
+    )
+
+    assert second.scan_bucket == "2026-12-21T23:30:00Z"
+    assert second.markets_seen == 1
+    assert second.markets_scanned == 0
+    assert second.markets_skipped_idempotent == 1
+    assert second.brackets_logged == 0
+    assert second.fills_updated == 0
+    assert second.new_orders_placed == 0
+
+    # Gamma still fetched for discovery, but no new forecast/CLOB work happened.
+    assert state["gamma_calls"] == 2
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 11
+
+    counts_after = {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in counts_before
+    }
+    assert counts_after == counts_before
+    assert counts_after["scans"] == 1
+    assert counts_after["forecast_runs"] == 1
+    assert counts_after["scan_rows"] == 11
+    assert counts_after["paper_orders"] == 1
+
+    # Original scan timestamp preserved (not overwritten by second run).
+    market = get_market_by_event_id(conn, "1585808")
+    scan = get_scan(conn, market_id=market.id, scan_bucket="2026-12-21T23:30:00Z")
+    assert scan.scanned_at == "2026-12-21T23:47:00Z"
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+    order = get_paper_order(conn, order_id)
+    assert order.created_at == "2026-12-21T23:47:00Z"
+
+
+# --------------------------------------------------------------------------
+# Conservative fill simulation across sequential buckets
+# --------------------------------------------------------------------------
+
+
+def test_open_order_on_scan1_fills_on_scan2_when_best_ask_crosses_limit(conn):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+
+    first = run_scan_mocked(conn, state, T_SCAN_1)
+    assert first.new_orders_placed == 1
+    assert first.fills_updated == 0
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+    order = get_paper_order(conn, order_id)
+    assert order.status == "open"
+    assert order.limit_price == Decimal("0.21")
+
+    # Next bucket: best ask drops to 0.21 <= limit 0.21 -> conservative fill.
+    # T_SCAN_2 is Dec 22 UTC but still Dec 21 in New York, so it is not expired.
+    state["books"][TARGET_TOKEN] = qualifying_book(
+        TARGET_TOKEN, bid="0.20", ask="0.21"
+    )
+    second = run_scan_mocked(conn, state, T_SCAN_2)
+
+    assert second.scan_bucket == "2026-12-22T00:00:00Z"
+    assert second.markets_scanned == 1
+    assert second.brackets_logged == 11
+    assert second.fills_updated == 1
+    assert second.orders_filled == 1
+    assert second.orders_expired == 0
+    assert second.new_orders_placed == 0
+
+    filled = get_paper_order(conn, order_id)
+    assert filled.status == "filled"
+    assert filled.filled_at == "2026-12-22T00:17:00Z"
+    assert filled.fill_basis == "best_ask=0.21<=limit=0.21"
+
+    # No duplicate order placed; the bracket is rejected as existing.
+    market = get_market_by_event_id(conn, "1585808")
+    scan2 = get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan2.id)[TARGET_LABEL]
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "existing_bracket_order"
+
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 22
+
+
+# --------------------------------------------------------------------------
+# Expiration: local target date passes / market closed
+# --------------------------------------------------------------------------
+
+
+def test_open_order_expires_to_unfilled_once_local_target_date_passes(conn):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    run_scan_mocked(conn, state, T_SCAN_1)
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+    assert get_paper_order(conn, order_id).status == "open"
+
+    # 06:00Z on Dec 22 is 01:00 local in New York on Dec 22 > target 2026-12-21.
+    # Book ask 0.22 > limit 0.21 so fill rule does not trigger.
+    past_date = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+    second = run_scan_mocked(conn, state, past_date)
+
+    assert second.scan_bucket == "2026-12-22T06:00:00Z"
+    assert second.fills_updated == 1
+    assert second.orders_filled == 0
+    assert second.orders_expired == 1
+    assert second.new_orders_placed == 0
+
+    expired = get_paper_order(conn, order_id)
+    assert expired.status == "unfilled"
+    assert expired.filled_at is None
+    assert expired.fill_basis is None
+
+    market = get_market_by_event_id(conn, "1585808")
+    scan2 = get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan2.id)[TARGET_LABEL]
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "market_expired"
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("close_level", ["event", "market"])
+def test_open_order_expires_when_market_is_closed(conn, close_level):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    run_scan_mocked(conn, state, T_SCAN_1)
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+    assert get_paper_order(conn, order_id).status == "open"
+
+    closed_event = copy.deepcopy(NYC_EVENT)
+    if close_level == "event":
+        closed_event["closed"] = True
+    else:
+        for market_raw in closed_event["markets"]:
+            tokens = json.loads(market_raw["clobTokenIds"])
+            if TARGET_TOKEN in tokens:
+                market_raw["closed"] = True
+                break
+    state["gamma_events"] = [closed_event]
+
+    # Local date is still Dec 21, but the market is marked closed.
+    second = run_scan_mocked(conn, state, T_SCAN_2)
+    assert second.orders_expired == 1
+    assert second.new_orders_placed == 0
+
+    expired = get_paper_order(conn, order_id)
+    assert expired.status == "unfilled"
+    assert expired.filled_at is None
+
+    market = get_market_by_event_id(conn, "1585808")
+    scan2 = get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan2.id)[TARGET_LABEL]
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "market_closed"
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+
+# --------------------------------------------------------------------------
+# Duplicate-bracket guard
+# --------------------------------------------------------------------------
+
+
+def test_duplicate_bracket_guard_rejects_second_order_for_open_position(conn):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    run_scan_mocked(conn, state, T_SCAN_1)
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+
+    # Same ask 0.22 > limit 0.21: open order stays open, still blocks duplicate.
+    second = run_scan_mocked(conn, state, T_SCAN_2)
+    assert second.fills_updated == 0
+    assert second.new_orders_placed == 0
+
+    order = get_paper_order(conn, order_id)
+    assert order.status == "open"
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+    market = get_market_by_event_id(conn, "1585808")
+    scan2 = get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan2.id)[TARGET_LABEL]
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "existing_bracket_order"
+
+
+# --------------------------------------------------------------------------
+# City-day and daily exposure caps across brackets
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("seed_limit", "seed_shares", "expect_qualified"),
+    [
+        # 2.50 + 1.05 = 3.55 > 3.50 city-day cap
+        ("0.25", "10", False),
+        # 2.45 + 1.05 = 3.50 exactly at cap -> allowed
+        ("0.35", "7", True),
+    ],
+)
+def test_city_day_exposure_cap_across_brackets(
+    conn, seed_limit, seed_shares, expect_qualified
+):
+    market, brackets = ingest_market_fixture(conn, NYC_EVENT)
+    target_bracket = next(b for b in brackets if b.label == TARGET_LABEL)
+    other_bracket = next(b for b in brackets if b.label != TARGET_LABEL)
+    seed_order(
+        conn,
+        market_id=market.id,
+        bracket_id=other_bracket.id,
+        limit_price=Decimal(seed_limit),
+        shares=Decimal(seed_shares),
+        status="filled",
+    )
+
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_scanned == 1
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan.id)[TARGET_LABEL]
+    assert target_row.bracket_id == target_bracket.id
+    if expect_qualified:
+        assert target_row.qualifies is True
+        assert summary.new_orders_placed == 1
+        assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 2
+    else:
+        assert target_row.qualifies is False
+        assert target_row.reason_rejected == "city_day_exposure_exceeded"
+        assert summary.new_orders_placed == 0
+        assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("seed_limit", "seed_shares", "expect_qualified"),
+    [
+        # 9.00 + 1.05 = 10.05 > 10.00 daily cap (different market, same target date)
+        ("0.90", "10", False),
+        # 8.95 + 1.05 = 10.00 exactly at cap -> allowed
+        ("0.895", "10", True),
+    ],
+)
+def test_daily_exposure_cap_across_markets(
+    conn, seed_limit, seed_shares, expect_qualified
+):
+    nyc_market, nyc_brackets = ingest_market_fixture(conn, NYC_EVENT)
+    chicago_market, chicago_brackets = ingest_market_fixture(conn, CHICAGO_EVENT)
+    assert nyc_market.target_date_local == chicago_market.target_date_local == "2026-12-21"
+    seed_order(
+        conn,
+        market_id=chicago_market.id,
+        bracket_id=chicago_brackets[0].id,
+        limit_price=Decimal(seed_limit),
+        shares=Decimal(seed_shares),
+        status="filled",
+    )
+
+    # Only the NYC event is discovered this scan; the seeded Chicago order still
+    # contributes to daily exposure for target_date_local 2026-12-21.
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_seen == 1
+    scan = get_scan(conn, market_id=nyc_market.id, scan_bucket=summary.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan.id)[TARGET_LABEL]
+    if expect_qualified:
+        assert target_row.qualifies is True
+        assert summary.new_orders_placed == 1
+        assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 2
+    else:
+        assert target_row.qualifies is False
+        assert target_row.reason_rejected == "daily_exposure_exceeded"
+        assert summary.new_orders_placed == 0
+        assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+
+# --------------------------------------------------------------------------
+# Resolution failures, batching, and book failures
+# --------------------------------------------------------------------------
+
+
+def test_resolution_not_ok_market_is_ingested_but_skipped_and_logged(conn, caplog):
+    bad = copy.deepcopy(NYC_EVENT)
+    bad["resolutionSource"] = "https://example.com/api/data/metar?ids=KLGA"
+    state = make_state(
+        events=[bad], books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)}
+    )
+
+    with caplog.at_level(logging.WARNING, logger="wedge.paper"):
+        summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_seen == 1
+    assert summary.markets_scanned == 0
+    assert summary.markets_skipped_resolution == 1
+    assert summary.brackets_logged == 0
+    assert summary.new_orders_placed == 0
+    assert state["gamma_calls"] == 1
+    assert state["forecast_calls"] == 0
+    assert state["clob_calls"] == []
+
+    market = get_market_by_event_id(conn, "1585808")
+    assert market is not None and market.resolution_ok is False
+    assert conn.execute("SELECT COUNT(*) FROM brackets").fetchone()[0] == 11
+    assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 0
+
+    msg = caplog.text
+    assert "resolution_not_ok" in msg
+    assert "resolution_source_bad_host" in msg
+
+
+def test_ensemble_forecast_fetched_once_per_station_date_per_scan(conn):
+    second_event = copy.deepcopy(NYC_EVENT)
+    second_event["id"] = "1585809"
+    for market_raw in second_event["markets"]:
+        tokens = json.loads(market_raw["clobTokenIds"])
+        market_raw["clobTokenIds"] = json.dumps([tok + "9" for tok in tokens])
+    state = make_state(events=[copy.deepcopy(NYC_EVENT), second_event])
+
+    summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_seen == 2
+    assert summary.markets_scanned == 2
+    assert summary.brackets_logged == 22
+    # Both markets share (KLGA, 2026-12-21): one ensemble HTTP call total.
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 22
+    assert conn.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 22
+
+
+def test_clob_book_fetch_failure_still_logs_every_bracket(conn, caplog):
+    def fail_target(_request):
+        return httpx.Response(503, json={"error": "book down"})
+
+    state = make_state(books={TARGET_TOKEN: fail_target})
+
+    with caplog.at_level(logging.ERROR, logger="wedge.paper"):
+        summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_scanned == 1
+    assert summary.brackets_logged == 11
+    assert summary.new_orders_placed == 0
+
+    market = get_market_by_event_id(conn, "1585808")
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    rows = list_scan_rows(conn, scan.id)
+    assert len(rows) == 11
+    target_bracket = get_bracket_by_token(conn, TARGET_TOKEN)
+    target_row = get_scan_row(
+        conn, next(r.id for r in rows if r.bracket_id == target_bracket.id)
+    )
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "clob_fetch_failed"
+    assert target_row.best_bid is None and target_row.best_ask is None
+    assert target_row.p_model == pytest.approx(EXPECTED_P_BY_LABEL[TARGET_LABEL])
+    assert "scan_bracket_book_failed" in caplog.text
