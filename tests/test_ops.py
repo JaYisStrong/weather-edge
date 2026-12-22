@@ -30,6 +30,15 @@ def _make_marker_db(path: Path) -> None:
         conn.close()
 
 
+def _enable_explicit_test_file_logging(monkeypatch, log_path: Path) -> None:
+    """Make CLI logging write to an explicit temp file during pytest."""
+
+    def _configure(*args, **kwargs):
+        return runtime.configure_logging(log_path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "configure_logging", _configure)
+
+
 def test_backup_parser_defaults_and_options():
     args = build_parser().parse_args(["backup"])
     assert args.command == "backup"
@@ -52,6 +61,7 @@ def test_locked_command_exits_cleanly_when_lock_busy(
     lock_path = lock_path_for_db(db_path)
     log_path = tmp_path / "logs" / "wedge.log"
     monkeypatch.setattr(runtime.config, "LOG_PATH", log_path)
+    _enable_explicit_test_file_logging(monkeypatch, log_path)
 
     def fail_scan(*args, **kwargs):
         raise AssertionError("run_scan should not run while the lock is held")
@@ -81,6 +91,7 @@ def test_scan_zero_markets_logs_warning_to_file_and_caplog(
     db_path = tmp_path / "wedge.db"
     log_path = tmp_path / "logs" / "wedge.log"
     monkeypatch.setattr(runtime.config, "LOG_PATH", log_path)
+    _enable_explicit_test_file_logging(monkeypatch, log_path)
 
     def fake_run_scan(conn, *, interval_minutes=30, **kwargs):
         return ScanSummary(
@@ -152,6 +163,7 @@ def test_cmd_backup_cli_writes_snapshot_and_prunes_old_files(
     old.write_text("old", encoding="utf-8")
     log_path = tmp_path / "logs" / "wedge.log"
     monkeypatch.setattr(runtime.config, "LOG_PATH", log_path)
+    _enable_explicit_test_file_logging(monkeypatch, log_path)
 
     assert main(["backup", "--db", str(db_path)]) == 0
 

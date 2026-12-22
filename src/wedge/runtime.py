@@ -41,12 +41,19 @@ def configure_logging(
     still observe records through ``caplog`` or their own handlers. Repeated
     calls reuse a handler for the same path and replace stale managed file
     handlers for different paths.
-    """
-    path = Path(log_path if log_path is not None else config.LOG_PATH).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
 
+    Under pytest (``PYTEST_CURRENT_TEST`` set), the default log file handler
+    is skipped unless an explicit ``log_path`` is supplied so test records do
+    not pollute the production ``logs/wedge.log`` file.
+    """
     wedge_logger = logging.getLogger("wedge")
     wedge_logger.setLevel(level)
+    wedge_logger.propagate = True
+    if log_path is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return wedge_logger
+
+    path = Path(log_path if log_path is not None else config.LOG_PATH).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(path.resolve())
 
     for handler in list(wedge_logger.handlers):
