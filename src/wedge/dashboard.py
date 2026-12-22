@@ -20,6 +20,7 @@ import sqlite3
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ _SCAN_LOG_EVENTS = {
     "scan_market_failed",
 }
 _EMPTY_EDGE_BUCKETS = ("10-15%", "15-20%", "20%+")
+REFRESH_INTERVAL_OPTIONS = ("30s", "1m", "5m")
+_REFRESH_INTERVAL_SECONDS = {"30s": 30, "1m": 60, "5m": 300}
 
 
 # --------------------------------------------------------------------------
@@ -1131,6 +1134,16 @@ def _fmt_pct(value: Decimal) -> str:
     return f"{value:.2f}%"
 
 
+def resolve_refresh_interval(enabled: bool, interval_label: str) -> int | None:
+    """Map sidebar auto-refresh controls to a fragment interval in seconds."""
+    if not enabled:
+        return None
+    try:
+        return _REFRESH_INTERVAL_SECONDS[interval_label]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported refresh interval: {interval_label!r}") from exc
+
+
 def render_dashboard() -> None:
     """Render the full Streamlit dashboard (requires dashboard extra)."""
     try:
@@ -1154,240 +1167,269 @@ def render_dashboard() -> None:
         "Database path",
         value="data/wedge.db",
         help="SQLite file opened in strict read-only URI mode",
+        key="db_path_input",
     )
-    refresh = st.sidebar.button("Refresh data", use_container_width=True)
+    refresh = st.sidebar.button(
+        "Refresh data",
+        use_container_width=True,
+        key="refresh_data_button",
+    )
+    auto_refresh = st.sidebar.toggle(
+        "Auto-refresh",
+        value=True,
+        key="auto_refresh_toggle",
+    )
+    refresh_interval_label = st.sidebar.selectbox(
+        "Refresh interval",
+        options=list(REFRESH_INTERVAL_OPTIONS),
+        index=1,
+        key="refresh_interval_select",
+    )
+    last_updated_slot = st.sidebar.empty()
     st.sidebar.caption(f"Log: {config.LOG_PATH}")
-
-    with st.spinner("Loading read-only snapshot..."):
-        data = load_dashboard_data(db_path_input)
 
     if refresh:
         st.toast("Refreshed data from disk")
-    if data.error_message:
-        st.warning(data.error_message)
 
-    st.title("Weather-Edge Paper Trading Dashboard")
-    st.caption(
-        f"Read-only snapshot · DB: `{data.db_path}` · "
-        "trader and scanner never share write locks"
-    )
+    run_every = resolve_refresh_interval(auto_refresh, refresh_interval_label)
 
-    # ------------------------------------------------------------------
-    # 1. Top KPI strip & exposure
-    # ------------------------------------------------------------------
-    st.subheader("Top KPI Strip & Exposure")
-    kpis = data.kpis
-    row1 = st.columns(4)
-    row1[0].metric("Active markets", f"{kpis.active_markets:,}")
-    row1[1].metric("Total scan rows", f"{kpis.total_scan_rows:,}")
-    row1[2].metric("Open orders", f"{kpis.open_orders:,}")
-    row1[3].metric("Open exposure", _fmt_usd(kpis.open_exposure_usd))
+    @st.fragment(run_every=run_every)
+    def render_live_body() -> None:
+        with st.spinner("Loading read-only snapshot..."):
+            data = load_dashboard_data(db_path_input)
 
-    row2 = st.columns(4)
-    row2[0].metric("Filled orders", f"{kpis.filled_orders:,}")
-    row2[1].metric("Settled net P&L", _fmt_usd(kpis.settled_net_pnl_usd))
-    row2[2].metric("ROI", _fmt_pct(kpis.roi_pct))
-    scan = data.scan_status
-    row2[3].metric(
-        "Latest scan status",
-        scan.label if scan.timestamp is not None else "N/A",
-        (
-            f"{scan.timestamp} · {scan.event or scan.status}"
-            if scan.timestamp is not None
-            else (scan.detail or "no scan log entry")
-        ),
-    )
-
-    # ------------------------------------------------------------------
-    # 2. City-Day Bracket Ladder
-    # ------------------------------------------------------------------
-    st.subheader("City-Day Bracket Ladder")
-    if not data.city_days:
-        st.info("No city-day markets are available yet.")
-    else:
-        selected = st.selectbox(
-            "Select city-day market",
-            options=list(data.city_days),
-            format_func=lambda option: option.label,
+        last_updated_slot.caption(
+            f"Last updated: {datetime.now().strftime('%H:%M:%S')}"
         )
-        ladder = load_bracket_ladder(
-            data.db_path,
-            selected.city,
-            selected.icao,
-            selected.target_date_local,
+        if data.error_message:
+            st.warning(data.error_message)
+
+        st.title("Weather-Edge Paper Trading Dashboard")
+        st.caption(
+            f"Read-only snapshot · DB: `{data.db_path}` · "
+            "trader and scanner never share write locks"
         )
-        if ladder is None:
-            st.info("No bracket ladder data found for the selected market.")
+
+        # ------------------------------------------------------------------
+        # 1. Top KPI strip & exposure
+        # ------------------------------------------------------------------
+        st.subheader("Top KPI Strip & Exposure")
+        kpis = data.kpis
+        row1 = st.columns(4)
+        row1[0].metric("Active markets", f"{kpis.active_markets:,}")
+        row1[1].metric("Total scan rows", f"{kpis.total_scan_rows:,}")
+        row1[2].metric("Open orders", f"{kpis.open_orders:,}")
+        row1[3].metric("Open exposure", _fmt_usd(kpis.open_exposure_usd))
+
+        row2 = st.columns(4)
+        row2[0].metric("Filled orders", f"{kpis.filled_orders:,}")
+        row2[1].metric("Settled net P&L", _fmt_usd(kpis.settled_net_pnl_usd))
+        row2[2].metric("ROI", _fmt_pct(kpis.roi_pct))
+        scan = data.scan_status
+        row2[3].metric(
+            "Latest scan status",
+            scan.label if scan.timestamp is not None else "N/A",
+            (
+                f"{scan.timestamp} · {scan.event or scan.status}"
+                if scan.timestamp is not None
+                else (scan.detail or "no scan log entry")
+            ),
+        )
+
+        # ------------------------------------------------------------------
+        # 2. City-Day Bracket Ladder
+        # ------------------------------------------------------------------
+        st.subheader("City-Day Bracket Ladder")
+        if not data.city_days:
+            st.info("No city-day markets are available yet.")
         else:
-            forecast = ladder.forecast
-            fcols = st.columns(4)
-            fcols[0].metric("mu", _fmt_num(forecast.mu, 2))
-            fcols[1].metric("sigma_final", _fmt_num(forecast.sigma_final, 3))
-            fcols[2].metric("n_members", f"{forecast.n_members:,}")
-            fcols[3].metric("Latest scan bucket", ladder.scan_bucket or "n/a")
+            selected = st.selectbox(
+                "Select city-day market",
+                options=list(data.city_days),
+                format_func=lambda option: option.label,
+                key="city_day_select",
+            )
+            ladder = load_bracket_ladder(
+                data.db_path,
+                selected.city,
+                selected.icao,
+                selected.target_date_local,
+            )
+            if ladder is None:
+                st.info("No bracket ladder data found for the selected market.")
+            else:
+                forecast = ladder.forecast
+                fcols = st.columns(4)
+                fcols[0].metric("mu", _fmt_num(forecast.mu, 2))
+                fcols[1].metric("sigma_final", _fmt_num(forecast.sigma_final, 3))
+                fcols[2].metric("n_members", f"{forecast.n_members:,}")
+                fcols[3].metric("Latest scan bucket", ladder.scan_bucket or "n/a")
 
-            chart = prepare_bracket_chart(ladder)
-            if ladder.rows and any(
-                value is not None
-                for value in (*chart.p_model, *chart.market_implied)
-            ):
-                fig = go.Figure(
+                chart = prepare_bracket_chart(ladder)
+                if ladder.rows and any(
+                    value is not None
+                    for value in (*chart.p_model, *chart.market_implied)
+                ):
+                    fig = go.Figure(
+                        data=[
+                            go.Bar(
+                                name="P(model)",
+                                x=list(chart.labels),
+                                y=list(chart.p_model),
+                            ),
+                            go.Bar(
+                                name="Market implied",
+                                x=list(chart.labels),
+                                y=list(chart.market_implied),
+                            ),
+                        ]
+                    )
+                    fig.update_layout(
+                        title=f"{ladder.city} ({ladder.icao}) · {ladder.target_date_local} ({ladder.unit})",
+                        barmode="group",
+                        xaxis_title="Bracket",
+                        yaxis_title="Probability",
+                        yaxis=dict(range=[0, 1]),
+                        legend=dict(orientation="h"),
+                        margin=dict(t=60, b=80),
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+                else:
+                    st.info("No forecast or order-book probabilities are stored for this scan.")
+
+                st.caption("Latest scan bracket evaluation")
+                st.dataframe(
+                    prepare_ladder_table(ladder),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+        # ------------------------------------------------------------------
+        # 3. Paper Orders & Settlements
+        # ------------------------------------------------------------------
+        st.subheader("Paper Orders & Settlements")
+        available_statuses = sorted(
+            {"open", "filled", "unfilled"} | {order.status for order in data.orders}
+        )
+        selected_statuses = st.multiselect(
+            "Order status filter",
+            options=available_statuses,
+            default=[status for status in available_statuses if status != "cancelled"],
+            key="order_status_filter",
+        )
+        filtered_orders = filter_orders(data.orders, selected_statuses)
+        if not filtered_orders:
+            st.info("No paper orders match the selected status filter.")
+        else:
+            st.dataframe(
+                prepare_orders_table(filtered_orders),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        # ------------------------------------------------------------------
+        # 4. Calibration & Accuracy Scorecard
+        # ------------------------------------------------------------------
+        st.subheader("Calibration & Accuracy Scorecard")
+        calibration = data.calibration
+        if calibration.settled_markets == 0:
+            st.info(
+                "No settled markets yet — waiting for settlement data. "
+                "Reliability, scoring deltas, and edge-bucket realization will "
+                "appear once markets are fully settled."
+            )
+        else:
+            score_cols = st.columns(2)
+            for col, row in zip(score_cols, prepare_score_summary(calibration)):
+                col.metric(
+                    f"{row.metric} delta (market − model)",
+                    _fmt_signed(row.improvement),
+                    (
+                        f"{_fmt_ci(row.ci_95)} · gate "
+                        f"{'PASS' if row.gate_passed else 'FAIL'}"
+                    ),
+                )
+                col.caption(
+                    f"model={_fmt_num(row.model)} · market={_fmt_num(row.market)}"
+                )
+
+            reliability = prepare_reliability_curve(calibration)
+            if not reliability.points:
+                st.info("No graded scan rows are available for a reliability curve yet.")
+            else:
+                rel_fig = go.Figure()
+                rel_fig.add_trace(
+                    go.Scatter(
+                        x=list(reliability.mean_p_model),
+                        y=list(reliability.realized_frequency),
+                        mode="lines+markers",
+                        text=[point.bin_label for point in reliability.points],
+                        textposition="top center",
+                        name="Model reliability",
+                    )
+                )
+                rel_fig.add_trace(
+                    go.Scatter(
+                        x=[0.0, 1.0],
+                        y=[0.0, 1.0],
+                        mode="lines",
+                        line=dict(dash="dash"),
+                        name="Perfect calibration (y = x)",
+                    )
+                )
+                rel_fig.update_layout(
+                    title="Reliability curve",
+                    xaxis_title="Mean P(model)",
+                    yaxis_title="Realized frequency",
+                    xaxis=dict(range=[0, 1]),
+                    yaxis=dict(range=[0, 1]),
+                    legend=dict(orientation="h"),
+                )
+                st.plotly_chart(rel_fig, use_container_width=True)
+
+            edge_points = prepare_edge_buckets(calibration)
+            if not edge_points:
+                st.info("No filled settled orders are available for edge-bucket realization.")
+            else:
+                edge_fig = go.Figure(
                     data=[
                         go.Bar(
-                            name="P(model)",
-                            x=list(chart.labels),
-                            y=list(chart.p_model),
+                            name="Mean claimed edge",
+                            x=[point.label for point in edge_points],
+                            y=[point.mean_claimed_edge_pct for point in edge_points],
                         ),
                         go.Bar(
-                            name="Market implied",
-                            x=list(chart.labels),
-                            y=list(chart.market_implied),
+                            name="Realized edge",
+                            x=[point.label for point in edge_points],
+                            y=[point.realized_edge_pct for point in edge_points],
                         ),
                     ]
                 )
-                fig.update_layout(
-                    title=f"{ladder.city} ({ladder.icao}) · {ladder.target_date_local} ({ladder.unit})",
+                edge_fig.update_layout(
+                    title="Edge-bucket realization (% of notional)",
                     barmode="group",
-                    xaxis_title="Bracket",
-                    yaxis_title="Probability",
-                    yaxis=dict(range=[0, 1]),
+                    xaxis_title="Claimed edge bucket",
+                    yaxis_title="Edge (%)",
                     legend=dict(orientation="h"),
-                    margin=dict(t=60, b=80),
                 )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.info("No forecast or order-book probabilities are stored for this scan.")
-
-            st.caption("Latest scan bracket evaluation")
-            st.dataframe(
-                prepare_ladder_table(ladder),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-    # ------------------------------------------------------------------
-    # 3. Paper Orders & Settlements
-    # ------------------------------------------------------------------
-    st.subheader("Paper Orders & Settlements")
-    available_statuses = sorted(
-        {"open", "filled", "unfilled"} | {order.status for order in data.orders}
-    )
-    selected_statuses = st.multiselect(
-        "Order status filter",
-        options=available_statuses,
-        default=[status for status in available_statuses if status != "cancelled"],
-    )
-    filtered_orders = filter_orders(data.orders, selected_statuses)
-    if not filtered_orders:
-        st.info("No paper orders match the selected status filter.")
-    else:
-        st.dataframe(
-            prepare_orders_table(filtered_orders),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    # ------------------------------------------------------------------
-    # 4. Calibration & Accuracy Scorecard
-    # ------------------------------------------------------------------
-    st.subheader("Calibration & Accuracy Scorecard")
-    calibration = data.calibration
-    if calibration.settled_markets == 0:
-        st.info(
-            "No settled markets yet — waiting for settlement data. "
-            "Reliability, scoring deltas, and edge-bucket realization will "
-            "appear once markets are fully settled."
-        )
-    else:
-        score_cols = st.columns(2)
-        for col, row in zip(score_cols, prepare_score_summary(calibration)):
-            col.metric(
-                f"{row.metric} delta (market − model)",
-                _fmt_signed(row.improvement),
-                (
-                    f"{_fmt_ci(row.ci_95)} · gate "
-                    f"{'PASS' if row.gate_passed else 'FAIL'}"
-                ),
-            )
-            col.caption(
-                f"model={_fmt_num(row.model)} · market={_fmt_num(row.market)}"
-            )
-
-        reliability = prepare_reliability_curve(calibration)
-        if not reliability.points:
-            st.info("No graded scan rows are available for a reliability curve yet.")
-        else:
-            rel_fig = go.Figure()
-            rel_fig.add_trace(
-                go.Scatter(
-                    x=list(reliability.mean_p_model),
-                    y=list(reliability.realized_frequency),
-                    mode="lines+markers",
-                    text=[point.bin_label for point in reliability.points],
-                    textposition="top center",
-                    name="Model reliability",
+                st.plotly_chart(edge_fig, use_container_width=True)
+                st.dataframe(
+                    [
+                        {
+                            "bucket": point.label,
+                            "count": point.count,
+                            "wins": point.wins,
+                            "mean_claimed_edge_pct": point.mean_claimed_edge_pct,
+                            "realized_win_rate_pct": point.realized_win_rate_pct,
+                            "realized_edge_pct": point.realized_edge_pct,
+                        }
+                        for point in edge_points
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
                 )
-            )
-            rel_fig.add_trace(
-                go.Scatter(
-                    x=[0.0, 1.0],
-                    y=[0.0, 1.0],
-                    mode="lines",
-                    line=dict(dash="dash"),
-                    name="Perfect calibration (y = x)",
-                )
-            )
-            rel_fig.update_layout(
-                title="Reliability curve",
-                xaxis_title="Mean P(model)",
-                yaxis_title="Realized frequency",
-                xaxis=dict(range=[0, 1]),
-                yaxis=dict(range=[0, 1]),
-                legend=dict(orientation="h"),
-            )
-            st.plotly_chart(rel_fig, use_container_width=True)
 
-        edge_points = prepare_edge_buckets(calibration)
-        if not edge_points:
-            st.info("No filled settled orders are available for edge-bucket realization.")
-        else:
-            edge_fig = go.Figure(
-                data=[
-                    go.Bar(
-                        name="Mean claimed edge",
-                        x=[point.label for point in edge_points],
-                        y=[point.mean_claimed_edge_pct for point in edge_points],
-                    ),
-                    go.Bar(
-                        name="Realized edge",
-                        x=[point.label for point in edge_points],
-                        y=[point.realized_edge_pct for point in edge_points],
-                    ),
-                ]
-            )
-            edge_fig.update_layout(
-                title="Edge-bucket realization (% of notional)",
-                barmode="group",
-                xaxis_title="Claimed edge bucket",
-                yaxis_title="Edge (%)",
-                legend=dict(orientation="h"),
-            )
-            st.plotly_chart(edge_fig, use_container_width=True)
-            st.dataframe(
-                [
-                    {
-                        "bucket": point.label,
-                        "count": point.count,
-                        "wins": point.wins,
-                        "mean_claimed_edge_pct": point.mean_claimed_edge_pct,
-                        "realized_win_rate_pct": point.realized_win_rate_pct,
-                        "realized_edge_pct": point.realized_edge_pct,
-                    }
-                    for point in edge_points
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
+    render_live_body()
 
 
 def main() -> None:

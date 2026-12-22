@@ -1,8 +1,11 @@
+import ast
 import sqlite3
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
+from wedge import dashboard
 from wedge.dashboard import (
     connect_readonly,
     empty_dashboard_data,
@@ -20,6 +23,7 @@ from wedge.dashboard import (
     query_city_days,
     query_kpis,
     query_paper_orders,
+    resolve_refresh_interval,
 )
 from wedge.db import (
     connect,
@@ -623,3 +627,39 @@ def test_parse_scan_log_status_tracks_latest_scan_event(tmp_path):
     missing = parse_scan_log_status(tmp_path / "absent.log")
     assert missing.status == "unavailable"
     assert missing.timestamp is None
+
+
+# --------------------------------------------------------------------------
+# Auto-refresh controls and lazy optional imports
+# --------------------------------------------------------------------------
+
+
+def test_resolve_refresh_interval_mapping_and_disable():
+    assert resolve_refresh_interval(True, "30s") == 30
+    assert resolve_refresh_interval(True, "1m") == 60
+    assert resolve_refresh_interval(True, "5m") == 300
+
+    assert resolve_refresh_interval(False, "30s") is None
+    assert resolve_refresh_interval(False, "1m") is None
+    assert resolve_refresh_interval(False, "5m") is None
+    assert resolve_refresh_interval(False, "unknown") is None
+
+    with pytest.raises(ValueError, match="Unsupported refresh interval"):
+        resolve_refresh_interval(True, "15s")
+
+
+def test_dashboard_has_no_top_level_streamlit_or_plotly_imports():
+    source_path = Path(dashboard.__file__)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+
+    top_level_modules: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level_modules.update(
+                alias.name.split(".")[0] for alias in node.names
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_modules.add(node.module.split(".")[0])
+
+    assert "streamlit" not in top_level_modules
+    assert "plotly" not in top_level_modules
