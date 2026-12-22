@@ -1,8 +1,8 @@
 # AGENTS.md — Standing Rules for `weather-edge`
 
 ## Core Constraints
-- **Stack:** Python 3.11+, `httpx`, `sqlite3` (stdlib), `zoneinfo` (stdlib), `math` (stdlib), `decimal` (stdlib), `pytest`. Do not add third-party packages (`scipy`, `pandas`, `pydantic`, etc.) without explicit approval.
-- **Paper Trading Only:** Never import `py-clob-client` or `web3`. Never read, write, or request wallet private keys, mnemonics, or authenticated Polymarket CLOB credentials.
+- **Stack:** Python 3.11+, core `wedge` CLI/scanner dependencies remain strictly stdlib + `httpx` (with `pytest` for tests). `streamlit` and `plotly` are allowed **only** as optional dependencies in the `[dashboard]` extra and may be imported **only** by `src/wedge/dashboard.py` for the read-only dashboard. Do not add other third-party packages (`scipy`, `pandas`, `pydantic`, etc.) without explicit approval.
+- **Paper Trading Only:** Never import `py-clob-client` or `web3`. Never read, write, or request wallet private keys, mnemonics, or authenticated Polymarket CLOB credentials. The dashboard must connect to SQLite in read-only URI mode and never mutate trading state.
 - **One Phase Per Session:** Implement only the requested phase. Run `pytest`, verify a clean diff, commit, and stop for approval before starting the next phase.
 
 ## API & Fixture Discipline
@@ -44,7 +44,8 @@ weather-edge/
 │   ├── metar.py         # aviationweather.gov observed truth + running max
 │   ├── settle.py        # Gamma resolution + METAR mismatch check
 │   ├── calibration.py   # Brier score, log loss, reliability, bootstrap CI
-│   └── cli.py           # scan | settle | report
+│   ├── dashboard.py     # optional read-only Streamlit + Plotly dashboard
+│   └── cli.py           # scan | settle | backup | report
 └── tests/
     ├── fixtures/        # recorded real API JSON
     └── test_*.py

@@ -15,6 +15,10 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+dashboard = [
+    "streamlit>=1.38",
+    "plotly>=5.24",
+]
 
 [project.scripts]
 wedge = "wedge.cli:main"
