@@ -6,6 +6,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 DB_PATH = DATA_DIR / "wedge.db"
+BACKUPS_DIR = DATA_DIR / "backups"
+BACKUP_RETENTION_DAYS = 14
+LOGS_DIR = PROJECT_ROOT / "logs"
+LOG_PATH = LOGS_DIR / "wedge.log"
 FIXTURES_DIR = PROJECT_ROOT / "tests" / "fixtures"
 
 # Gaussian dispersion floors, expressed in the station's native unit.

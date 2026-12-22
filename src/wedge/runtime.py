@@ -1,0 +1,184 @@
+"""Runtime helpers: file logging, non-blocking locks, and SQLite backups.
+
+All helpers in this module use only the Python standard library so the
+scheduled CLI can run without additional dependencies.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import logging
+import os
+import re
+import sqlite3
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+
+from wedge import config
+
+_BACKUP_RE = re.compile(r"^wedge_(\d{4}-\d{2}-\d{2})\.db$")
+_MANAGED_HANDLER_ATTR = "_wedge_managed_file_handler"
+
+
+class _UtcFormatter(logging.Formatter):
+    converter = time.gmtime
+
+
+def configure_logging(
+    log_path: str | Path | None = None,
+    *,
+    level: int = logging.INFO,
+) -> logging.Logger:
+    """Attach the structured file handler to the ``wedge`` logger.
+
+    The logger keeps propagating to the root logger so tests and callers can
+    still observe records through ``caplog`` or their own handlers. Repeated
+    calls reuse a handler for the same path and replace stale managed file
+    handlers for different paths.
+    """
+    path = Path(log_path if log_path is not None else config.LOG_PATH).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    wedge_logger = logging.getLogger("wedge")
+    wedge_logger.setLevel(level)
+    resolved = str(path.resolve())
+
+    for handler in list(wedge_logger.handlers):
+        if not getattr(handler, _MANAGED_HANDLER_ATTR, False):
+            continue
+        if (
+            isinstance(handler, logging.FileHandler)
+            and handler.baseFilename == resolved
+        ):
+            return wedge_logger
+        wedge_logger.removeHandler(handler)
+        handler.close()
+
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setLevel(level)
+    handler.setFormatter(
+        _UtcFormatter(
+            "%(asctime)sZ %(levelname)s %(name)s %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+    )
+    setattr(handler, _MANAGED_HANDLER_ATTR, True)
+    wedge_logger.addHandler(handler)
+    wedge_logger.propagate = True
+    return wedge_logger
+
+
+def lock_path_for_db(db_path: str | Path) -> Path:
+    """Return the lock file path guarding commands against one database."""
+    raw = str(db_path)
+    if raw == ":memory:":
+        return Path(tempfile.gettempdir()) / f"wedge-memory-{os.getpid()}.lock"
+    return Path(f"{Path(raw).expanduser()}.lock")
+
+
+@contextmanager
+def non_blocking_flock(lock_path: str | Path) -> Iterator[bool]:
+    """Acquire an exclusive non-blocking ``flock`` on ``lock_path``.
+
+    Yields ``True`` when the lock was acquired and ``False`` when another
+    process already holds it. The lock file is intentionally left in place:
+    unlinking a lock file while another process waits on its inode can break
+    mutual exclusion.
+    """
+    path = Path(lock_path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        if acquired:
+            try:
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{os.getpid()}\n")
+                handle.flush()
+            except OSError:
+                pass
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+@dataclass(frozen=True, slots=True)
+class BackupResult:
+    """Outcome of one SQLite backup and retention pass."""
+
+    backup_path: Path
+    pruned: tuple[Path, ...] = ()
+
+
+def backup_database(
+    source_path: str | Path,
+    backup_dir: str | Path,
+    *,
+    day: date | None = None,
+    retention_days: int = config.BACKUP_RETENTION_DAYS,
+) -> BackupResult:
+    """Snapshot a SQLite database and prune snapshots older than retention.
+
+    The snapshot uses SQLite's online backup API and is written to
+    ``<backup_dir>/wedge_YYYY-MM-DD.db``. Only files matching that dated
+    naming pattern are considered for pruning, based on their embedded date.
+    """
+    if retention_days < 0:
+        raise ValueError("retention_days must be non-negative")
+
+    source = Path(source_path).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(f"source database does not exist: {source}")
+
+    snapshot_day = day or date.today()
+    target_dir = Path(backup_dir).expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = target_dir / f"wedge_{snapshot_day.isoformat()}.db"
+    if source.resolve() == backup_path.resolve():
+        raise ValueError("source database cannot also be the backup target")
+
+    source_conn = sqlite3.connect(str(source))
+    try:
+        dest_conn = sqlite3.connect(str(backup_path))
+        try:
+            source_conn.backup(dest_conn)
+        finally:
+            dest_conn.close()
+    finally:
+        source_conn.close()
+
+    cutoff = snapshot_day - timedelta(days=retention_days)
+    pruned: list[Path] = []
+    for candidate in sorted(target_dir.iterdir()):
+        if not candidate.is_file():
+            continue
+        match = _BACKUP_RE.match(candidate.name)
+        if match is None:
+            continue
+        try:
+            candidate_day = date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        if candidate_day < cutoff:
+            candidate.unlink()
+            pruned.append(candidate)
+
+    return BackupResult(backup_path=backup_path, pruned=tuple(pruned))

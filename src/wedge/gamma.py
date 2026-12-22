@@ -57,6 +57,7 @@ from wedge.stations import STATIONS, Station
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 GAMMA_EVENTS_PATH = "/events"
+GAMMA_MAX_PAGES = 50
 
 logger = logging.getLogger("wedge.gamma")
 
@@ -551,12 +552,88 @@ def ingest_event(
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
+def _fetch_events_page(
+    client: httpx.Client,
+    url: str,
+    params: dict[str, Any],
+    *,
+    offset: int,
+    max_retries: int,
+    backoff_base: float,
+    sleep: Callable[[float], None],
+    log: logging.Logger,
+) -> list[dict[str, Any]]:
+    """Fetch one events page with bounded retries and backoff."""
+    last_error: str = "unknown"
+    for attempt in range(max_retries + 1):
+        try:
+            resp = client.get(url, params=params)
+            if resp.status_code == 200:
+                data = resp.json()
+                if not isinstance(data, list):
+                    raise GammaFetchError(
+                        f"expected JSON list from {url}, got {type(data).__name__}"
+                    )
+                return data
+            last_error = f"http_status={resp.status_code}"
+            if resp.status_code not in _RETRYABLE_STATUS or attempt == max_retries:
+                _log_struct(
+                    log,
+                    logging.ERROR,
+                    "gamma_fetch_failed",
+                    url=url,
+                    offset=offset,
+                    attempt=attempt + 1,
+                    status=resp.status_code,
+                )
+                raise GammaFetchError(f"GET {url} failed with status {resp.status_code}")
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            if attempt == max_retries:
+                _log_struct(
+                    log,
+                    logging.ERROR,
+                    "gamma_fetch_failed",
+                    url=url,
+                    offset=offset,
+                    attempt=attempt + 1,
+                    error=last_error,
+                )
+                raise GammaFetchError(f"GET {url} failed after retries: {last_error}") from exc
+        except ValueError as exc:  # JSON decode error
+            _log_struct(
+                log,
+                logging.ERROR,
+                "gamma_fetch_bad_json",
+                url=url,
+                offset=offset,
+                attempt=attempt + 1,
+                error=str(exc),
+            )
+            raise GammaFetchError(f"GET {url} returned invalid JSON") from exc
+
+        delay = backoff_base * (2 ** attempt)
+        _log_struct(
+            log,
+            logging.WARNING,
+            "gamma_fetch_retry",
+            url=url,
+            offset=offset,
+            attempt=attempt + 1,
+            error=last_error,
+            sleep_seconds=delay,
+        )
+        sleep(delay)
+    raise GammaFetchError(f"GET {url} failed: {last_error}")  # pragma: no cover
+
+
 def fetch_events(
     *,
     tag_slug: str = "weather",
     active: bool = True,
     closed: bool = False,
     limit: int = 100,
+    max_pages: int = GAMMA_MAX_PAGES,
     timeout: float = HTTP_TIMEOUT_SECONDS,
     max_retries: int = HTTP_MAX_RETRIES,
     backoff_base: float = HTTP_BACKOFF_BASE_SECONDS,
@@ -564,9 +641,18 @@ def fetch_events(
     sleep: Callable[[float], None] = time.sleep,
     log: logging.Logger = logger,
 ) -> list[dict[str, Any]]:
-    """Fetch active weather events from Gamma, with bounded retries."""
+    """Fetch active weather events from Gamma with offset pagination.
+
+    Pages are requested with ``offset`` stepping by ``limit`` until a page
+    returns fewer than ``limit`` items or ``max_pages`` is reached.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    if max_pages <= 0:
+        raise ValueError("max_pages must be positive")
+
     url = f"{GAMMA_BASE_URL}{GAMMA_EVENTS_PATH}"
-    params: dict[str, Any] = {
+    base_params: dict[str, Any] = {
         "tag_slug": tag_slug,
         "active": str(active).lower(),
         "closed": str(closed).lower(),
@@ -577,61 +663,31 @@ def fetch_events(
         "Accept": "application/json",
         "Accept-Encoding": "gzip",
     }
-    last_error: str = "unknown"
+    events: list[dict[str, Any]] = []
     with httpx.Client(timeout=timeout, headers=headers, transport=transport) as client:
-        for attempt in range(max_retries + 1):
-            try:
-                resp = client.get(url, params=params)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if not isinstance(data, list):
-                        raise GammaFetchError(
-                            f"expected JSON list from {url}, got {type(data).__name__}"
-                        )
-                    return data
-                last_error = f"http_status={resp.status_code}"
-                if resp.status_code not in _RETRYABLE_STATUS or attempt == max_retries:
-                    _log_struct(
-                        log,
-                        logging.ERROR,
-                        "gamma_fetch_failed",
-                        url=url,
-                        attempt=attempt + 1,
-                        status=resp.status_code,
-                    )
-                    raise GammaFetchError(f"GET {url} failed with status {resp.status_code}")
-            except httpx.HTTPError as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
-                if attempt == max_retries:
-                    _log_struct(
-                        log,
-                        logging.ERROR,
-                        "gamma_fetch_failed",
-                        url=url,
-                        attempt=attempt + 1,
-                        error=last_error,
-                    )
-                    raise GammaFetchError(f"GET {url} failed after retries: {last_error}") from exc
-            except ValueError as exc:  # JSON decode error
-                _log_struct(
-                    log,
-                    logging.ERROR,
-                    "gamma_fetch_bad_json",
-                    url=url,
-                    attempt=attempt + 1,
-                    error=str(exc),
-                )
-                raise GammaFetchError(f"GET {url} returned invalid JSON") from exc
-
-            delay = backoff_base * (2 ** attempt)
-            _log_struct(
-                log,
-                logging.WARNING,
-                "gamma_fetch_retry",
-                url=url,
-                attempt=attempt + 1,
-                error=last_error,
-                sleep_seconds=delay,
+        for page in range(max_pages):
+            offset = page * limit
+            params = {**base_params, "offset": offset}
+            page_events = _fetch_events_page(
+                client,
+                url,
+                params,
+                offset=offset,
+                max_retries=max_retries,
+                backoff_base=backoff_base,
+                sleep=sleep,
+                log=log,
             )
-            sleep(delay)
-    raise GammaFetchError(f"GET {url} failed: {last_error}")  # pragma: no cover
+            events.extend(page_events)
+            if len(page_events) < limit:
+                return events
+        _log_struct(
+            log,
+            logging.WARNING,
+            "gamma_fetch_max_pages",
+            url=url,
+            limit=limit,
+            max_pages=max_pages,
+            events=len(events),
+        )
+    return events

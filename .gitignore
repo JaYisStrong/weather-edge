@@ -6,5 +6,6 @@ __pycache__/
 .venv/
 .python/
 data/
+logs/
 *.db
 *.sqlite3

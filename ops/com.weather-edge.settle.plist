@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.weather-edge.settle</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/Users/johnpaulculala/weather-edge/.venv/bin/wedge settle --db /Users/johnpaulculala/weather-edge/data/wedge.db &amp;&amp; /Users/johnpaulculala/weather-edge/.venv/bin/wedge backup --db /Users/johnpaulculala/weather-edge/data/wedge.db</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/johnpaulculala/weather-edge</string>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>17</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/johnpaulculala/weather-edge/logs/settle.launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/johnpaulculala/weather-edge/logs/settle.launchd.err.log</string>
+</dict>
+</plist>

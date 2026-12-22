@@ -522,8 +522,58 @@ def test_fetch_events_success_sends_expected_params_and_headers():
     assert "active=true" in seen["url"]
     assert "closed=false" in seen["url"]
     assert "limit=100" in seen["url"]
+    assert "offset=0" in seen["url"]
     assert seen["ua"] and "weather-edge" in seen["ua"]
     assert "gzip" in (seen["ae"] or "")
+
+
+def test_fetch_events_paginates_past_first_100_events():
+    page_requests: list[tuple[int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        limit = int(request.url.params["limit"])
+        page_requests.append((offset, limit))
+        if offset == 0:
+            return httpx.Response(
+                200, json=[{"id": f"event-{i}"} for i in range(limit)]
+            )
+        if offset == limit:
+            return httpx.Response(
+                200, json=[{"id": "event-100"}, {"id": "event-101"}]
+            )
+        raise AssertionError(f"unexpected offset: {offset}")
+
+    events = fetch_events(transport=httpx.MockTransport(handler))
+
+    assert page_requests == [(0, 100), (100, 100)]
+    assert len(events) == 102
+    assert events[0]["id"] == "event-0"
+    assert events[99]["id"] == "event-99"
+    assert events[-2:] == [{"id": "event-100"}, {"id": "event-101"}]
+
+
+def test_fetch_events_stops_at_max_pages_guard(caplog):
+    page_requests: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        page_requests.append(offset)
+        return httpx.Response(
+            200, json=[{"id": f"event-{offset}-{i}"} for i in range(2)]
+        )
+
+    with caplog.at_level(logging.WARNING, logger="wedge.gamma"):
+        events = fetch_events(
+            limit=2,
+            max_pages=3,
+            transport=httpx.MockTransport(handler),
+        )
+
+    assert page_requests == [0, 2, 4]
+    assert len(events) == 6
+    assert "gamma_fetch_max_pages" in caplog.text
+    assert "max_pages" in caplog.text
 
 
 def test_fetch_events_retries_with_exponential_backoff(caplog):

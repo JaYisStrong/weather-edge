@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.weather-edge.scan</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/johnpaulculala/weather-edge/.venv/bin/wedge</string>
+        <string>scan</string>
+        <string>--db</string>
+        <string>/Users/johnpaulculala/weather-edge/data/wedge.db</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/johnpaulculala/weather-edge</string>
+    <key>StartInterval</key>
+    <integer>1800</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/johnpaulculala/weather-edge/logs/scan.launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/johnpaulculala/weather-edge/logs/scan.launchd.err.log</string>
+</dict>
+</plist>
