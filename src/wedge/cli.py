@@ -7,14 +7,10 @@ from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 
+from wedge.calibration import compute_report, format_report
 from wedge.db import connect, init_db
 from wedge.paper import ScanSummary, run_scan
 from wedge.settle import SettleSummary, run_settlement
-
-
-def _stub(name: str, phase: str) -> int:
-    print(f"wedge {name}: not implemented yet ({phase})")
-    return 0
 
 
 def _positive_int(value: str) -> int:
@@ -83,7 +79,15 @@ def cmd_settle(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    return _stub("report", "later phase")
+    _ensure_db_parent(args.db)
+    conn = connect(Path(args.db).expanduser() if args.db != ":memory:" else args.db)
+    try:
+        init_db(conn)
+        report = compute_report(conn, seed=args.seed)
+    finally:
+        conn.close()
+    print(format_report(report))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,6 +117,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_settle.set_defaults(func=cmd_settle)
 
     p_report = sub.add_parser("report", help="report paper-trading performance")
+    p_report.add_argument(
+        "--db",
+        default="data/wedge.db",
+        help="path to SQLite database (default: data/wedge.db)",
+    )
+    p_report.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="deterministic bootstrap RNG seed (default: 42)",
+    )
     p_report.set_defaults(func=cmd_report)
 
     return parser

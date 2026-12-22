@@ -5,14 +5,18 @@ import pytest
 
 from wedge import cli
 from wedge.cli import build_parser, main
+from wedge.db import (
+    connect,
+    get_or_create_scan,
+    init_db,
+    insert_bracket,
+    insert_market,
+    insert_paper_order,
+    insert_scan_row,
+    insert_settlement,
+)
 from wedge.paper import ScanSummary
 from wedge.settle import SettleSummary
-
-
-def test_stub_subcommand_runs(capsys):
-    assert main(["report"]) == 0
-    out = capsys.readouterr().out
-    assert "wedge report: not implemented yet" in out
 
 
 def test_no_command_exits_with_usage_error(capsys):
@@ -50,6 +54,22 @@ def test_settle_parser_defaults():
 def test_settle_parser_accepts_db():
     args = build_parser().parse_args(["settle", "--db", "/tmp/custom.db"])
     assert args.db == "/tmp/custom.db"
+
+
+def test_report_parser_defaults():
+    args = build_parser().parse_args(["report"])
+    assert args.command == "report"
+    assert args.db == "data/wedge.db"
+    assert args.seed == 42
+    assert args.func is cli.cmd_report
+
+
+def test_report_parser_accepts_db_and_seed():
+    args = build_parser().parse_args(
+        ["report", "--db", "/tmp/custom.db", "--seed", "7"]
+    )
+    assert args.db == "/tmp/custom.db"
+    assert args.seed == 7
 
 
 def test_scan_parser_accepts_db_and_interval():
@@ -169,3 +189,140 @@ def test_cmd_settle_formats_negative_net_pnl(tmp_path, monkeypatch, capsys):
     assert main(["settle", "--db", str(tmp_path / "wedge.db")]) == 0
     out = capsys.readouterr().out
     assert "net P&L: -$1.05" in out
+
+
+def test_cmd_report_empty_db_initializes_and_prints_graceful_scorecard(
+    tmp_path, capsys
+):
+    db_path = tmp_path / "nested" / "wedge.db"
+
+    assert main(["report", "--db", str(db_path)]) == 0
+    out = capsys.readouterr().out
+    assert "no settled markets" in out
+    assert "Settled markets: 0" in out
+    assert "Graded scan rows: 0" in out
+    assert "Brier score" in out
+    assert "Log loss" in out
+    assert "Reliability" in out
+    assert "Cluster bootstrap" in out
+    assert "Paper trading" in out
+    assert "Edge buckets" in out
+    assert "Diagnostics" in out
+    assert "Resolution mismatches: 0" in out
+    assert "n/a" in out
+
+    assert db_path.exists()
+    disk_conn = sqlite3.connect(db_path)
+    try:
+        version = disk_conn.execute("PRAGMA user_version").fetchone()[0]
+        assert version == 1
+    finally:
+        disk_conn.close()
+
+
+def test_cmd_report_passes_seed_and_initializes_schema(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "wedge.db"
+    real_compute = cli.compute_report
+    captured = {}
+
+    def fake_compute(conn, *, seed=42, **kwargs):
+        captured["seed"] = seed
+        captured["tables"] = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        return real_compute(conn, seed=seed, **kwargs)
+
+    monkeypatch.setattr(cli, "compute_report", fake_compute)
+
+    assert main(["report", "--db", str(db_path), "--seed", "9"]) == 0
+    out = capsys.readouterr().out
+    assert "seed=9" in out
+    assert captured["seed"] == 9
+    assert {
+        "markets",
+        "brackets",
+        "scans",
+        "forecast_runs",
+        "scan_rows",
+        "paper_orders",
+        "settlements",
+    } <= captured["tables"]
+
+
+def test_cmd_report_prints_full_scorecard_for_settled_market(tmp_path, capsys):
+    db_path = tmp_path / "settled.db"
+    conn = connect(db_path)
+    try:
+        init_db(conn)
+        market_id = insert_market(
+            conn,
+            event_id="cli-report-event",
+            city="New York",
+            icao="KLGA",
+            target_date_local="2026-12-21",
+            unit="F",
+            rules_text="rules",
+            rules_hash="hash",
+            resolution_ok=True,
+        )
+        bracket_id = insert_bracket(
+            conn,
+            market_id=market_id,
+            token_id_yes="cli-report-token",
+            label="50°F to 51°F",
+            low=50,
+            high=51,
+            kind="closed",
+        )
+        scan_id = get_or_create_scan(
+            conn,
+            market_id=market_id,
+            scan_bucket="2026-12-21T22:30:00Z",
+            scanned_at="2026-12-21T22:30:00Z",
+        )
+        row_id = insert_scan_row(
+            conn,
+            scan_id=scan_id,
+            bracket_id=bracket_id,
+            p_model=0.8,
+            best_bid=Decimal("0.49"),
+            best_ask=Decimal("0.51"),
+            mid=Decimal("0.50"),
+            spread=Decimal("0.02"),
+            depth_at_bid=Decimal("10"),
+            qualifies=True,
+        )
+        insert_paper_order(
+            conn,
+            scan_row_id=row_id,
+            limit_price=Decimal("0.50"),
+            shares=Decimal("10"),
+            status="filled",
+            created_at="2026-12-21T22:00:00Z",
+            filled_at="2026-12-21T22:30:00Z",
+            fill_basis="test",
+        )
+        insert_settlement(
+            conn,
+            bracket_id=bracket_id,
+            outcome="yes",
+            observed_high=50.0,
+            graded_at="2026-12-22T12:00:00Z",
+        )
+    finally:
+        conn.close()
+
+    assert main(["report", "--db", str(db_path), "--seed", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "Settled markets: 1" in out
+    assert "Graded scan rows: 1" in out
+    assert "Brier score" in out
+    assert "seed=5" in out
+    assert "Paper trading" in out
+    assert "Total orders: 1" in out
+    assert "fill rate: 100.00%" in out
+    assert "Realized net P&L: $5.00" in out
+    assert "Resolution mismatches: 0" in out
