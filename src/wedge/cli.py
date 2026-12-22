@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from decimal import Decimal
 from pathlib import Path
 
 from wedge.db import connect, init_db
 from wedge.paper import ScanSummary, run_scan
+from wedge.settle import SettleSummary, run_settlement
 
 
 def _stub(name: str, phase: str) -> int:
@@ -53,8 +55,31 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_pnl(value: Decimal) -> str:
+    if value < 0:
+        return f"-${-value:.2f}"
+    return f"${value:.2f}"
+
+
 def cmd_settle(args: argparse.Namespace) -> int:
-    return _stub("settle", "Phase 3+")
+    _ensure_db_parent(args.db)
+    conn = connect(Path(args.db).expanduser() if args.db != ":memory:" else args.db)
+    try:
+        init_db(conn)
+        summary: SettleSummary = run_settlement(conn)
+    finally:
+        conn.close()
+    print(
+        "wedge settle: "
+        f"markets checked: {summary.markets_checked}, "
+        f"markets newly settled: {summary.markets_newly_settled}, "
+        f"brackets graded: {summary.brackets_graded}, "
+        f"resolution mismatches: {summary.resolution_mismatches}, "
+        f"paper trade wins: {summary.paper_trade_wins}, "
+        f"paper trade losses: {summary.paper_trade_losses}, "
+        f"net P&L: {_format_pnl(summary.net_pnl_usd)}"
+    )
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -80,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.set_defaults(func=cmd_scan)
 
     p_settle = sub.add_parser("settle", help="settle open paper positions")
+    p_settle.add_argument(
+        "--db",
+        default="data/wedge.db",
+        help="path to SQLite database (default: data/wedge.db)",
+    )
     p_settle.set_defaults(func=cmd_settle)
 
     p_report = sub.add_parser("report", help="report paper-trading performance")
