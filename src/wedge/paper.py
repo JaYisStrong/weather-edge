@@ -7,7 +7,10 @@ High-level flow per scan bucket
    skipped before any forecast or order-book work.
 2. For each eligible market, fetch the ensemble once per
    ``(icao, target_date_local)`` through a shared :class:`ForecastClient`,
-   run the probability model, and persist one ``forecast_runs`` row.
+   run the probability model, and persist one ``forecast_runs`` row. For
+   same-day markets only, fetch recent METAR observations at most once per
+   station per scan, compute the station-native running observed high
+   (including ``SPECI``), and truncate impossible brackets before logging.
 3. For every bracket in the market:
    * fetch the live CLOB book,
    * update existing ``open`` paper orders (conservative fill first, then
@@ -71,8 +74,13 @@ from wedge.gamma import (
     ingest_event,
     parse_event,
 )
+from wedge.metar import fetch_observations, running_high_from_observations
 from wedge.pricing import BracketDecision, evaluate_bracket
-from wedge.probability import GaussianModelV1, ProbabilityModel
+from wedge.probability import (
+    GaussianModelV1,
+    ProbabilityModel,
+    truncate_probabilities_for_running_max,
+)
 from wedge.rules import ParsedBracket
 from wedge.stations import STATIONS, Station
 
@@ -157,6 +165,80 @@ def _target_date_passed(now_dt: datetime, station: Station, target_date_local: s
     target = date.fromisoformat(target_date_local)
     local_today = now_dt.astimezone(station.zone).date()
     return local_today > target
+
+
+def _same_day_metar_hours(now_dt: datetime, station: Station) -> int:
+    """Choose enough recent METAR hours to cover the station's current local day."""
+    local_today = now_dt.astimezone(station.zone).date()
+    start_local = datetime(
+        local_today.year,
+        local_today.month,
+        local_today.day,
+        tzinfo=station.zone,
+    )
+    start_utc = start_local.astimezone(timezone.utc)
+    elapsed_hours = (now_dt - start_utc).total_seconds() / 3600.0
+    if elapsed_hours <= 0:
+        return 24
+    return max(24, int(elapsed_hours) + 6)
+
+
+def _resolve_running_max(
+    conn: sqlite3.Connection,
+    *,
+    station: Station,
+    target_date_local: str,
+    now_dt: datetime,
+    transport: httpx.BaseTransport | None,
+    timeout: float,
+    max_retries: int,
+    backoff_base: float,
+    sleep: Callable[[float], None],
+    cache: dict[str, int | None],
+    log: logging.Logger,
+) -> int | None:
+    """Fetch once per station/scan and compute the station-native running high."""
+    if station.icao in cache:
+        return cache[station.icao]
+    try:
+        observations = fetch_observations(
+            conn,
+            station.icao,
+            hours=_same_day_metar_hours(now_dt, station),
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            transport=transport,
+            sleep=sleep,
+            now=now_dt,
+            log=log,
+        )
+        running_max = running_high_from_observations(
+            observations, station, target_date_local
+        )
+    except Exception as exc:  # noqa: BLE001 - METAR is best-effort for scans
+        running_max = None
+        _log_struct(
+            log,
+            logging.WARNING,
+            "scan_running_max_fallback",
+            station=station.icao,
+            target_date_local=target_date_local,
+            reason="metar_fetch_failed",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    else:
+        if running_max is None:
+            _log_struct(
+                log,
+                logging.INFO,
+                "scan_running_max_fallback",
+                station=station.icao,
+                target_date_local=target_date_local,
+                reason="no_same_day_observations",
+            )
+    cache[station.icao] = running_max
+    return running_max
 
 
 # --------------------------------------------------------------------------
@@ -371,6 +453,7 @@ def run_scan(
     gamma_transport: httpx.BaseTransport | None = None,
     forecast_transport: httpx.BaseTransport | None = None,
     clob_transport: httpx.BaseTransport | None = None,
+    metar_transport: httpx.BaseTransport | None = None,
     forecast_client: ForecastClient | None = None,
     clob_client: httpx.Client | None = None,
     model: ProbabilityModel | None = None,
@@ -384,11 +467,11 @@ def run_scan(
 ) -> ScanSummary:
     """Run one idempotent scan bucket and return a :class:`ScanSummary`.
 
-    ``transport`` can route all three HTTP sources (Gamma, Open-Meteo, CLOB)
+    ``transport`` can route all HTTP sources (Gamma, Open-Meteo, CLOB, METAR)
     through a single mocked transport; explicit ``gamma_transport``,
-    ``forecast_transport``, and ``clob_transport`` override it per source.
-    Caller-supplied ``forecast_client`` / ``clob_client`` are used as-is and
-    not closed by this function.
+    ``forecast_transport``, ``clob_transport``, and ``metar_transport`` override
+    it per source. Caller-supplied ``forecast_client`` / ``clob_client`` are
+    used as-is and not closed by this function.
     """
     now_dt = _coerce_utc_datetime(now)
     scan_bucket = floor_scan_bucket(now_dt, interval_minutes)
@@ -408,6 +491,7 @@ def run_scan(
     probability_model: ProbabilityModel = model if model is not None else GaussianModelV1()
 
     gt = gamma_transport if gamma_transport is not None else transport
+    mt = metar_transport if metar_transport is not None else transport
     raw_events = fetch_events(
         transport=gt,
         timeout=timeout,
@@ -429,6 +513,7 @@ def run_scan(
     orders_filled = 0
     orders_expired = 0
     new_orders_placed = 0
+    running_max_cache: dict[str, int | None] = {}
 
     created_clob_client = False
     if clob_client is None:
@@ -578,6 +663,55 @@ def run_scan(
                 )
                 continue
 
+            model_probabilities: tuple[Any, ...] = distribution.probabilities
+            target_date = date.fromisoformat(market.target_date_local)
+            local_today = now_dt.astimezone(station.zone).date()
+            if target_date == local_today:
+                running_max = _resolve_running_max(
+                    conn,
+                    station=station,
+                    target_date_local=market.target_date_local,
+                    now_dt=now_dt,
+                    transport=mt,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    backoff_base=backoff_base,
+                    sleep=sleep,
+                    cache=running_max_cache,
+                    log=log,
+                )
+                if running_max is not None:
+                    truncation = truncate_probabilities_for_running_max(
+                        distribution.probabilities,
+                        parsed_brackets,
+                        running_max,
+                    )
+                    if truncation.adjusted:
+                        model_probabilities = truncation.probabilities
+                        _log_struct(
+                            log,
+                            logging.INFO,
+                            "running_max_truncation_applied",
+                            station=station.icao,
+                            market_id=market.id,
+                            target_date_local=market.target_date_local,
+                            running_max=running_max,
+                            unit=station.unit,
+                            brackets_zeroed=truncation.brackets_zeroed,
+                        )
+                    elif truncation.fallback_reason is not None:
+                        _log_struct(
+                            log,
+                            logging.DEBUG,
+                            "running_max_truncation_skipped",
+                            station=station.icao,
+                            market_id=market.id,
+                            target_date_local=market.target_date_local,
+                            running_max=running_max,
+                            unit=station.unit,
+                            reason=truncation.fallback_reason,
+                        )
+
             insert_forecast_run(
                 conn,
                 scan_id=scan_id,
@@ -595,7 +729,7 @@ def run_scan(
                 now_dt, station, market.target_date_local
             )
 
-            for bracket, p_model in zip(brackets, distribution.probabilities):
+            for bracket, p_model in zip(brackets, model_probabilities):
                 bracket_closed = (
                     market.event_id in closed_event_ids
                     or bracket.token_id_yes in closed_token_ids
@@ -681,7 +815,7 @@ def run_scan(
                     conn,
                     scan_id=scan_id,
                     bracket_id=bracket.id,
-                    p_model=p_model,
+                    p_model=float(p_model),
                     best_bid=best_bid,
                     best_ask=best_ask,
                     mid=mid,

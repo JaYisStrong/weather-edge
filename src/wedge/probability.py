@@ -16,7 +16,8 @@ from __future__ import annotations
 import math
 import statistics
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Protocol, Sequence, runtime_checkable
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Protocol, Sequence, runtime_checkable
 
 if TYPE_CHECKING:
     from wedge.forecast import EnsembleForecast
@@ -77,6 +78,171 @@ def bracket_prob(
         return _clamp01(1.0 - norm_cdf((low - 0.5 - mu) / sigma))
 
     raise ValueError(f"unknown bracket kind: {kind!r}")
+
+
+# 18 decimal places keeps normalized probabilities exact under Decimal's
+# default 28-digit context while avoiding float rounding drift.
+_PROB_QUANTUM = Decimal("0.000000000000000001")
+
+
+@dataclass(frozen=True, slots=True)
+class RunningMaxTruncation:
+    """Result of applying an observed same-day running maximum to brackets.
+
+    ``probabilities`` is aligned with the input bracket sequence and uses
+    :class:`decimal.Decimal` values. Zeroed impossible brackets carry exactly
+    ``Decimal(0)``; surviving probabilities sum to exactly ``Decimal(1)`` when
+    ``adjusted`` is true. When ``fallback_reason`` is set, ``probabilities``
+    contains the original untruncated forecast probabilities.
+    """
+
+    probabilities: tuple[Decimal, ...]
+    brackets_zeroed: int
+    adjusted: bool
+    fallback_reason: str | None = None
+
+    def __iter__(self) -> Iterator[Decimal]:
+        return iter(self.probabilities)
+
+    def __len__(self) -> int:
+        return len(self.probabilities)
+
+    def __getitem__(self, index: int | slice) -> Decimal | tuple[Decimal, ...]:
+        return self.probabilities[index]
+
+
+def _probability_decimal(value: Any, field: str) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field} must be a decimal probability, got {value!r}")
+    try:
+        result = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"{field} is not a valid decimal: {value!r}") from exc
+    if not result.is_finite() or result < 0:
+        raise ValueError(f"{field} must be finite and >= 0, got {value!r}")
+    return result
+
+
+def truncate_probabilities_for_running_max(
+    probabilities: Sequence[float | int | str | Decimal],
+    brackets: Sequence[ParsedBracket],
+    running_max: int | float | str | Decimal,
+) -> RunningMaxTruncation:
+    """Zero brackets impossible given a same-day observed running high.
+
+    ``running_max`` is in the same native unit as the bracket bounds. A
+    ``closed`` or ``lower`` bracket is strictly impossible when its finite
+    upper bound is below the already-observed high (``high < M``); an
+    ``upper`` tail remains possible because the day's high can still rise.
+    Surviving probabilities are renormalized with :class:`decimal.Decimal` so
+    their sum is exactly ``1``.
+
+    Fallback cases return the original probabilities untruncated and
+    ``adjusted=False``: no finite bracket bounds, ``running_max`` greater than
+    every finite bracket bound, or no remaining probability mass to normalize.
+    """
+    if len(probabilities) != len(brackets):
+        raise ValueError(
+            f"probabilities length {len(probabilities)} != brackets length {len(brackets)}"
+        )
+    if isinstance(running_max, bool) or running_max is None:
+        raise ValueError(f"running_max must be a number, got {running_max!r}")
+    try:
+        running_max_dec = (
+            running_max if isinstance(running_max, Decimal) else Decimal(str(running_max))
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"running_max is not a valid decimal: {running_max!r}") from exc
+    if not running_max_dec.is_finite():
+        raise ValueError(f"running_max must be finite, got {running_max!r}")
+
+    original = tuple(
+        _probability_decimal(p, f"probabilities[{i}]")
+        for i, p in enumerate(probabilities)
+    )
+
+    def _fallback(reason: str) -> RunningMaxTruncation:
+        return RunningMaxTruncation(
+            probabilities=original,
+            brackets_zeroed=0,
+            adjusted=False,
+            fallback_reason=reason,
+        )
+
+    finite_bounds: list[Decimal] = []
+    for bracket in brackets:
+        if bracket.low is not None:
+            finite_bounds.append(Decimal(str(bracket.low)))
+        if bracket.high is not None:
+            finite_bounds.append(Decimal(str(bracket.high)))
+    if not finite_bounds:
+        return _fallback("no_finite_bracket_bounds")
+    if running_max_dec > max(finite_bounds):
+        return _fallback("running_max_exceeds_all_finite_bounds")
+
+    zeroed_indices: list[int] = []
+    for i, bracket in enumerate(brackets):
+        if bracket.kind == "upper":
+            continue
+        if bracket.kind not in ("closed", "lower"):
+            raise ValueError(f"unknown bracket kind: {bracket.kind!r}")
+        if bracket.high is None:
+            raise ValueError(f"{bracket.kind} bracket requires a finite high bound")
+        if Decimal(str(bracket.high)) < running_max_dec:
+            zeroed_indices.append(i)
+
+    if not zeroed_indices:
+        return RunningMaxTruncation(
+            probabilities=original,
+            brackets_zeroed=0,
+            adjusted=False,
+            fallback_reason=None,
+        )
+
+    zeroed = set(zeroed_indices)
+    remaining_total = sum(
+        (p for i, p in enumerate(original) if i not in zeroed),
+        Decimal(0),
+    )
+    if remaining_total <= 0:
+        return _fallback("no_remaining_probability_mass")
+
+    with localcontext() as ctx:
+        ctx.prec = 60
+        raw_normalized = [
+            Decimal(0) if i in zeroed else (p / remaining_total)
+            for i, p in enumerate(original)
+        ]
+    survivors = [i for i, p in enumerate(raw_normalized) if p > 0]
+    if not survivors:
+        return _fallback("no_remaining_probability_mass")
+
+    anchor = max(survivors, key=lambda i: raw_normalized[i])
+    normalized = [Decimal(0)] * len(original)
+    for i in survivors:
+        if i == anchor:
+            continue
+        quantized = raw_normalized[i].quantize(_PROB_QUANTUM, rounding=ROUND_HALF_UP)
+        normalized[i] = quantized if quantized > 0 else Decimal(0)
+    other_total = sum(
+        (normalized[i] for i in survivors if i != anchor),
+        Decimal(0),
+    )
+    anchor_value = Decimal(1) - other_total
+    if anchor_value < 0:
+        return _fallback("no_remaining_probability_mass")
+    normalized[anchor] = anchor_value
+
+    return RunningMaxTruncation(
+        probabilities=tuple(normalized),
+        brackets_zeroed=len(zeroed_indices),
+        adjusted=True,
+        fallback_reason=None,
+    )
+
+
+# Short alias for callers that prefer the concise name.
+truncate_for_running_max = truncate_probabilities_for_running_max
 
 
 @dataclass(frozen=True, slots=True)

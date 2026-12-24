@@ -7,7 +7,9 @@ Observed raw METAR shape (from the live ``aviationweather.gov/api/data/metar``
   ``METAR KLGA 221051Z 30012KT 10SM SCT250 04/M06 A3022 RMK AO2 SLP233 T00441056``.
 * Routine reports start with ``METAR`` (a corrected routine report may contain
   ``COR`` after the observation time, as in the KLGA fixture). Unplanned
-  specials start with ``SPECI`` and must not count toward the daily high.
+  specials start with ``SPECI`` and are excluded from final settlement highs,
+  but are included in the intraday running high used to truncate same-day
+  forecast probabilities.
 * North American stations include an 8-digit tenths-of-°C ``T`` group in the
   remarks (``T00441056`` -> +4.4°C, dew point -5.6°C; ``T10340089`` -> -3.4°C).
   International stations commonly only report whole-degree body temperatures
@@ -342,7 +344,9 @@ def fetch_observations(
 
     HTTP 204 (no observations) returns an empty list. Retryable 429/5xx and
     transport failures use exponential backoff. SPECI reports are persisted
-    with ``is_speci=True`` for audit but never count toward ``observed_high``.
+    with ``is_speci=True`` for audit; they are excluded from the default
+    settlement ``observed_high`` but included by ``running_observed_high`` and
+    ``running_high_from_observations`` for intraday probability truncation.
     """
     icao_upper = icao.upper()
     now_dt = _coerce_utc_datetime(now)
@@ -516,12 +520,16 @@ def observed_high(
     conn: sqlite3.Connection,
     station: Station | str,
     target_date_local: str | date,
+    *,
+    include_speci: bool = False,
 ) -> int | None:
-    """Compute the routine-METAR daily high in station-native whole degrees.
+    """Compute the daily high in station-native whole degrees.
 
     Observations are filtered to the station's local midnight-to-midnight day
-    (using its IANA timezone). ``SPECI`` observations never count. Returns
-    ``None`` when the local day contains no routine observations.
+    (using its IANA timezone). By default ``SPECI`` observations are excluded
+    for settlement truth; pass ``include_speci=True`` to include them in an
+    intraday running maximum. Returns ``None`` when the local day contains no
+    qualifying observations.
     """
     station_obj = get_station(station) if isinstance(station, str) else station
     start_utc, end_utc = local_day_bounds_utc(station_obj, target_date_local)
@@ -531,10 +539,11 @@ def observed_high(
         """
         SELECT temp_c
         FROM observations
-        WHERE icao = ? AND is_speci = 0 AND obs_time >= ? AND obs_time < ?
+        WHERE icao = ? AND (? = 1 OR is_speci = 0)
+          AND obs_time >= ? AND obs_time < ?
         ORDER BY obs_time, id
         """,
-        (station_obj.icao, start_iso, end_iso),
+        (station_obj.icao, int(bool(include_speci)), start_iso, end_iso),
     ).fetchall()
     if not rows:
         return None
@@ -545,6 +554,44 @@ def observed_high(
     return max(reported_values)
 
 
+def running_observed_high(
+    conn: sqlite3.Connection,
+    station: Station | str,
+    target_date_local: str | date,
+) -> int | None:
+    """Compute the intraday running high including routine and SPECI reports."""
+    return observed_high(conn, station, target_date_local, include_speci=True)
+
+
+def running_high_from_observations(
+    observations: Iterable[Observation],
+    station: Station | str,
+    target_date_local: str | date,
+) -> int | None:
+    """Compute the running high from fetched observations for one local day.
+
+    Both routine METAR and ``SPECI`` observations count. Returns ``None`` when
+    no fetched observation falls on the station-local target calendar date.
+    """
+    station_obj = get_station(station) if isinstance(station, str) else station
+    start_utc, end_utc = local_day_bounds_utc(station_obj, target_date_local)
+    reported_values: list[int] = []
+    for obs in observations:
+        if obs.icao.upper() != station_obj.icao:
+            continue
+        raw_time = obs.obs_time
+        parsed_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        if parsed_time.tzinfo is None:
+            parsed_time = parsed_time.replace(tzinfo=timezone.utc)
+        obs_dt = parsed_time.astimezone(timezone.utc)
+        if start_utc <= obs_dt < end_utc:
+            reported_values.append(
+                reported_temperature(obs.temp_c, station_obj.unit)
+            )
+    return max(reported_values) if reported_values else None
+
+
 # Friendly aliases for callers that prefer the longer names.
 fetch_metar = fetch_observations
 compute_observed_high = observed_high
+compute_running_high = running_observed_high
