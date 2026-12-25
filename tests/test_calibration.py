@@ -637,6 +637,58 @@ def test_paper_pnl_reports_clean_totals_excluding_collapsed_ask_fills(conn):
     assert "net P&L: $4.00" in text
 
 
+def test_regime_scores_split_pre_day_and_same_day_with_truncated_count(conn):
+    m = new_market(conn, "regime-event", icao="KLGA", target_date_local="2026-12-21", unit="F")
+    b = add_bracket(conn, m, "tok-reg", label="50°F to 51°F", low=50, high=51)
+
+    # Pre-day in NYC (2026-12-20T22:00Z = 17:00 EST on Dec 20)
+    pre_scan = add_scan(
+        conn,
+        m,
+        bucket="2026-12-20T22:00:00Z",
+        scanned_at="2026-12-20T22:00:00Z",
+        forecast=(50.0, 2.0),
+    )
+    add_row(conn, pre_scan, b, p_model=0.6, best_bid=Decimal("0.49"), best_ask=Decimal("0.51"), mid=Decimal("0.50"))
+
+    # Same-day in NYC (2026-12-21T16:00Z = 11:00 EST on Dec 21) with running_max set
+    same_scan = get_or_create_scan(
+        conn,
+        market_id=m,
+        scan_bucket="2026-12-21T16:00:00Z",
+        scanned_at="2026-12-21T16:00:00Z",
+    )
+    insert_forecast_run(
+        conn,
+        scan_id=same_scan,
+        market_id=m,
+        fetched_at="2026-12-21T16:00:00Z",
+        model_run_time=None,
+        mu=50.0,
+        sigma_ens=1.5,
+        sigma_final=1.5,
+        n_ecmwf=1,
+        n_gfs=1,
+        running_max=48.0,
+    )
+    add_row(conn, same_scan, b, p_model=0.9, best_bid=Decimal("0.79"), best_ask=Decimal("0.81"), mid=Decimal("0.80"))
+
+    settle(conn, b, "yes", observed_high=50.0)
+    report = compute_report(conn)
+    by_regime = {r.regime: r for r in report.regime_scores}
+    assert by_regime["pre_day"].n_rows == 1
+    assert by_regime["pre_day"].n_truncated_rows == 0
+    assert by_regime["pre_day"].brier_model == pytest.approx(0.16)
+    assert by_regime["same_day"].n_rows == 1
+    assert by_regime["same_day"].n_truncated_rows == 1
+    assert by_regime["same_day"].brier_model == pytest.approx(0.01)
+
+    text = format_report(report)
+    assert "By timing regime:" in text
+    assert "pre_day  (n=1)" in text
+    assert "same_day (n=1, truncated=1)" in text
+
+
 def test_partial_settlement_market_is_excluded_entirely(conn):
     market_id = new_market(conn, "partial-event")
     b0 = add_bracket(conn, market_id, "partial-tok-0", low=50, high=51)

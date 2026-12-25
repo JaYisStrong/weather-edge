@@ -351,6 +351,7 @@ def test_full_scan_end_to_end_logs_all_brackets_and_orders_only_qualifiers(conn)
     assert target_row.mid == Decimal("0.21")
     assert target_row.spread == Decimal("0.02")
     assert target_row.depth_at_bid == Decimal("10")
+    assert target_row.tick_size == Decimal("0.01")
 
     # 52-53°F bracket uses the exact saved live CLOB fixture: 0.73/0.82 spread 0.09
     fixture_row = by_label["52°F to 53°F"]

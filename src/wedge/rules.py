@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Iterable, Sequence
 
 from wedge.db import BracketKind, Unit
@@ -164,6 +165,29 @@ def check_tiling(brackets: Iterable[ParsedBracket]) -> TilingResult:
             issues.append(f"overlap: upper >= {upper_low} overlaps integers up to {expected_next - 1}")
 
     return TilingResult(ok=not issues, issues=tuple(issues))
+
+
+def high_matches_bounds(
+    kind: str,
+    low: int | None,
+    high: int | None,
+    observed_high: int | float | Decimal | None,
+) -> bool:
+    """Check whether a station-unit observed high falls inside bracket bounds."""
+    if observed_high is None:
+        return False
+    value = Decimal(str(observed_high))
+    if kind == "lower":
+        return high is not None and value <= Decimal(high)
+    if kind == "upper":
+        return low is not None and value >= Decimal(low)
+    if kind == "closed":
+        return (
+            low is not None
+            and high is not None
+            and Decimal(low) <= value <= Decimal(high)
+        )
+    return False
 
 
 def rules_hash(rules_text: str) -> str:

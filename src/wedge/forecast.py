@@ -25,7 +25,6 @@ requested with ``models=ecmwf_ifs025,gfs025``):
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
@@ -43,6 +42,7 @@ from wedge.config import (
     HTTP_TIMEOUT_SECONDS,
     USER_AGENT,
 )
+from wedge.runtime import log_struct as _log_struct
 from wedge.stations import Station
 
 FORECAST_BASE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
@@ -74,10 +74,6 @@ class EnsembleForecast:
     fetched_at: str
     model_run_time: str | None
     n_hours: int
-
-
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
 
 
 def utc_now_iso() -> str:

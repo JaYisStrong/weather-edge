@@ -692,3 +692,55 @@ def test_dashboard_has_no_top_level_streamlit_or_plotly_imports():
 
     assert "streamlit" not in top_level_modules
     assert "plotly" not in top_level_modules
+
+
+def test_bracket_ladder_uses_stored_sub_penny_tick_size():
+    conn = connect(":memory:")
+    try:
+        init_db(conn)
+        m = insert_market(
+            conn,
+            event_id="tick-evt",
+            city="New York",
+            icao="KLGA",
+            target_date_local="2026-12-25",
+            unit="F",
+            rules_text="rules",
+            rules_hash="h",
+            resolution_ok=True,
+        )
+        b = insert_bracket(
+            conn,
+            market_id=m,
+            token_id_yes="tok-tick",
+            label="50°F to 51°F",
+            low=50,
+            high=51,
+            kind="closed",
+        )
+        scan_id = get_or_create_scan(
+            conn,
+            market_id=m,
+            scan_bucket="2026-12-25T15:00:00Z",
+            scanned_at="2026-12-25T15:00:00Z",
+        )
+        insert_scan_row(
+            conn,
+            scan_id=scan_id,
+            bracket_id=b,
+            p_model=0.30,
+            best_bid=Decimal("0.010"),
+            best_ask=Decimal("0.020"),
+            mid=Decimal("0.015"),
+            spread=Decimal("0.010"),
+            depth_at_bid=Decimal("50"),
+            tick_size=Decimal("0.001"),
+            qualifies=False,
+            reason_rejected="collapsed_ask",
+        )
+        ladder = query_bracket_ladder(conn, "New York", "KLGA", "2026-12-25")
+        assert ladder is not None
+        assert len(ladder.rows) == 1
+        assert ladder.rows[0].maker_bid == Decimal("0.011")
+    finally:
+        conn.close()

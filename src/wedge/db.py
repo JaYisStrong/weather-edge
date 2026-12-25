@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS scan_rows (
     mid             TEXT,
     spread          TEXT,
     depth_at_bid    TEXT,
+    tick_size       TEXT,
     qualifies       INTEGER NOT NULL CHECK (qualifies IN (0, 1)),
     reason_rejected TEXT,
     UNIQUE (scan_id, bracket_id),
@@ -199,6 +200,7 @@ class ScanRow:
     depth_at_bid: Decimal | None
     qualifies: bool
     reason_rejected: str | None
+    tick_size: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,14 +247,24 @@ def connect(db_path: str | Path = ":memory:") -> sqlite3.Connection:
     return conn
 
 
-def _ensure_forecast_running_max_column(conn: sqlite3.Connection) -> None:
-    """Idempotently add nullable ``running_max`` to ``forecast_runs``."""
-    columns = {
-        row[1]
-        for row in conn.execute("PRAGMA table_info(forecast_runs)").fetchall()
-    }
-    if "running_max" not in columns:
-        conn.execute("ALTER TABLE forecast_runs ADD COLUMN running_max REAL")
+def _ensure_optional_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add nullable columns introduced after initial v1 rollout."""
+    migrations = (
+        ("forecast_runs", "running_max", "REAL"),
+        ("scan_rows", "tick_size", "TEXT"),
+    )
+    changed = False
+    for table, column, col_type in migrations:
+        columns = {
+            row[1]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if not columns:
+            continue
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+            changed = True
+    if changed:
         conn.commit()
 
 
@@ -272,7 +284,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     elif version == SCHEMA_VERSION:
-        _ensure_forecast_running_max_column(conn)
+        _ensure_optional_columns(conn)
         return
     elif version > SCHEMA_VERSION:
         raise RuntimeError(
@@ -394,6 +406,7 @@ def _scan_row(row: sqlite3.Row) -> ScanRow:
         depth_at_bid=_db_to_dec(row["depth_at_bid"]),
         qualifies=bool(row["qualifies"]),
         reason_rejected=row["reason_rejected"],
+        tick_size=_db_to_dec(row["tick_size"]),
     )
 
 
@@ -666,6 +679,7 @@ def insert_scan_row(
     mid: Decimal | None = None,
     spread: Decimal | None = None,
     depth_at_bid: Decimal | None = None,
+    tick_size: Decimal | None = None,
     qualifies: bool,
     reason_rejected: str | None = None,
 ) -> int:
@@ -673,8 +687,8 @@ def insert_scan_row(
         """
         INSERT INTO scan_rows
             (scan_id, bracket_id, p_model, best_bid, best_ask, mid, spread,
-             depth_at_bid, qualifies, reason_rejected)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             depth_at_bid, tick_size, qualifies, reason_rejected)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             scan_id,
@@ -685,6 +699,7 @@ def insert_scan_row(
             _dec_to_db(mid),
             _dec_to_db(spread),
             _dec_to_db(depth_at_bid),
+            _dec_to_db(tick_size),
             _bool_to_db(qualifies),
             reason_rejected,
         ),

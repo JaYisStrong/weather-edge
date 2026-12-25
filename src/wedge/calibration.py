@@ -26,6 +26,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from wedge.rules import high_matches_bounds
+from wedge.stations import STATIONS
+
 _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 _LOG_LOSS_EPS = 1e-6
@@ -162,6 +165,31 @@ class BootstrapResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RegimeScore:
+    """Proper scoring rules for one timing regime (pre-day vs same-day)."""
+
+    regime: str
+    n_rows: int
+    n_truncated_rows: int
+    brier_model: float | None
+    brier_market: float | None
+    log_loss_model: float | None
+    log_loss_market: float | None
+
+    @property
+    def brier_improvement(self) -> float | None:
+        if self.brier_market is None or self.brier_model is None:
+            return None
+        return self.brier_market - self.brier_model
+
+    @property
+    def log_loss_improvement(self) -> float | None:
+        if self.log_loss_market is None or self.log_loss_model is None:
+            return None
+        return self.log_loss_market - self.log_loss_model
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """Complete Phase 9 scorecard for ``wedge report``."""
 
@@ -172,6 +200,7 @@ class CalibrationReport:
     edge_buckets: tuple[EdgeBucket, ...]
     diagnostics: Diagnostics
     bootstrap: BootstrapResult
+    regime_scores: tuple[RegimeScore, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +211,8 @@ class ScoredObservation:
     p_model: float
     p_market: float
     y: float
+    regime: str = "pre_day"
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,12 +519,22 @@ def _market_price(row: sqlite3.Row) -> float | None:
 
 
 def _load_market_observations(
-    conn: sqlite3.Connection, market_id: int
+    conn: sqlite3.Connection, market: sqlite3.Row
 ) -> list[ScoredObservation]:
+    market_id = int(market["id"])
+    station = STATIONS.get(str(market["icao"]).upper())
+    target_date_local = str(market["target_date_local"])
     rows = conn.execute(
         """
         SELECT sr.id AS scan_row_id, sr.p_model, sr.mid, sr.best_bid, sr.best_ask,
-               s.outcome
+               sc.scanned_at, s.outcome,
+               (
+                   SELECT fr.running_max
+                   FROM forecast_runs fr
+                   WHERE fr.scan_id = sc.id
+                   ORDER BY fr.id DESC
+                   LIMIT 1
+               ) AS running_max
         FROM scan_rows sr
         JOIN scans sc ON sc.id = sr.scan_id
         JOIN brackets b ON b.id = sr.bracket_id AND b.market_id = sc.market_id
@@ -511,12 +552,21 @@ def _load_market_observations(
         market_price = _market_price(row)
         if market_price is None:
             continue
+        scanned_dt = _parse_utc(row["scanned_at"])
+        if station is not None and scanned_dt is not None:
+            local_date = scanned_dt.astimezone(station.zone).date().isoformat()
+            regime = "pre_day" if local_date < target_date_local else "same_day"
+        else:
+            regime = "pre_day"
+        truncated = row["running_max"] is not None
         observations.append(
             ScoredObservation(
                 market_id=market_id,
                 p_model=float(row["p_model"]),
                 p_market=market_price,
                 y=1.0 if row["outcome"] == "yes" else 0.0,
+                regime=regime,
+                truncated=truncated,
             )
         )
     return observations
@@ -721,21 +771,7 @@ def _paper_and_edge_metrics(
 
 
 def _high_matches_bracket(row: sqlite3.Row, observed_high: float) -> bool:
-    value = Decimal(str(observed_high))
-    kind = row["kind"]
-    low = row["low"]
-    high = row["high"]
-    if kind == "lower":
-        return high is not None and value <= Decimal(high)
-    if kind == "upper":
-        return low is not None and value >= Decimal(low)
-    if kind == "closed":
-        return (
-            low is not None
-            and high is not None
-            and Decimal(low) <= value <= Decimal(high)
-        )
-    return False
+    return high_matches_bounds(row["kind"], row["low"], row["high"], observed_high)
 
 
 def _compute_diagnostics(
@@ -851,6 +887,29 @@ def _compute_diagnostics(
 # --------------------------------------------------------------------------
 
 
+def _regime_scores(
+    observations: Sequence[ScoredObservation],
+) -> tuple[RegimeScore, ...]:
+    result: list[RegimeScore] = []
+    for regime in ("pre_day", "same_day"):
+        subset = [obs for obs in observations if obs.regime == regime]
+        p_model = [obs.p_model for obs in subset]
+        p_market = [obs.p_market for obs in subset]
+        outcomes = [obs.y for obs in subset]
+        result.append(
+            RegimeScore(
+                regime=regime,
+                n_rows=len(subset),
+                n_truncated_rows=sum(1 for obs in subset if obs.truncated),
+                brier_model=brier_score(p_model, outcomes),
+                brier_market=brier_score(p_market, outcomes),
+                log_loss_model=log_loss(p_model, outcomes),
+                log_loss_market=log_loss(p_market, outcomes),
+            )
+        )
+    return tuple(result)
+
+
 def compute_report(
     conn: sqlite3.Connection,
     *,
@@ -865,12 +924,13 @@ def compute_report(
 
     for market in markets:
         market_id = int(market["id"])
-        market_observations = _load_market_observations(conn, market_id)
+        market_observations = _load_market_observations(conn, market)
         observations.extend(market_observations)
         clusters.append(market_observations)
         orders.extend(_load_market_orders(conn, market_id))
 
     scores = _score_observations(observations)
+    regime_scores = _regime_scores(observations)
     paper, edge_buckets = _paper_and_edge_metrics(orders)
     diagnostics = _compute_diagnostics(conn, markets)
     bootstrap = cluster_bootstrap(
@@ -884,6 +944,7 @@ def compute_report(
         edge_buckets=edge_buckets,
         diagnostics=diagnostics,
         bootstrap=bootstrap,
+        regime_scores=regime_scores,
     )
 
 
@@ -967,6 +1028,25 @@ def format_report(report: CalibrationReport) -> str:
                 f"market: {_fmt_float(scores.log_loss_market)}  "
                 f"delta (market-model): {_fmt_signed(scores.log_loss_improvement)}"
             ),
+        ]
+    )
+    if report.regime_scores:
+        lines.append("By timing regime:")
+        for reg in report.regime_scores:
+            trunc_note = (
+                f", truncated={reg.n_truncated_rows}"
+                if reg.regime == "same_day"
+                else ""
+            )
+            lines.append(
+                f"  {reg.regime:<8} (n={reg.n_rows}{trunc_note})  "
+                f"Brier model/mkt/delta: {_fmt_float(reg.brier_model)}/"
+                f"{_fmt_float(reg.brier_market)}/{_fmt_signed(reg.brier_improvement)}  "
+                f"LogLoss model/mkt/delta: {_fmt_float(reg.log_loss_model)}/"
+                f"{_fmt_float(reg.log_loss_market)}/{_fmt_signed(reg.log_loss_improvement)}"
+            )
+    lines.extend(
+        [
             "",
             "Reliability (binned by p_model):",
             "  Bin          N   Mean P(model)  Mean P(market)  Realized",

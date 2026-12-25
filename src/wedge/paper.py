@@ -84,6 +84,11 @@ from wedge.probability import (
     truncate_probabilities_for_running_max,
 )
 from wedge.rules import ParsedBracket
+from wedge.runtime import (
+    coerce_utc_datetime as _coerce_utc_datetime,
+    log_struct as _log_struct,
+    metar_hours_needed,
+)
 from wedge.stations import STATIONS, Station
 
 logger = logging.getLogger("wedge.paper")
@@ -91,10 +96,6 @@ logger = logging.getLogger("wedge.paper")
 DEFAULT_SCAN_INTERVAL_MINUTES = 30
 COLLAPSED_ASK_THRESHOLD = Decimal("0.03")
 _ZERO = Decimal("0")
-
-
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,21 +126,6 @@ class ScanSummary:
 # --------------------------------------------------------------------------
 # Time / bucket helpers
 # --------------------------------------------------------------------------
-
-
-def _coerce_utc_datetime(now: datetime | str | None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if isinstance(now, str):
-        raw = now[:-1] + "+00:00" if now.endswith("Z") else now
-        dt = datetime.fromisoformat(raw)
-    elif isinstance(now, datetime):
-        dt = now
-    else:
-        raise TypeError(f"now must be datetime, str, or None; got {type(now).__name__}")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def floor_scan_bucket(
@@ -174,17 +160,7 @@ def _target_date_passed(now_dt: datetime, station: Station, target_date_local: s
 def _same_day_metar_hours(now_dt: datetime, station: Station) -> int:
     """Choose enough recent METAR hours to cover the station's current local day."""
     local_today = now_dt.astimezone(station.zone).date()
-    start_local = datetime(
-        local_today.year,
-        local_today.month,
-        local_today.day,
-        tzinfo=station.zone,
-    )
-    start_utc = start_local.astimezone(timezone.utc)
-    elapsed_hours = (now_dt - start_utc).total_seconds() / 3600.0
-    if elapsed_hours <= 0:
-        return 24
-    return max(24, int(elapsed_hours) + 6)
+    return metar_hours_needed(station, local_today, now_dt)
 
 
 def _resolve_running_max(
@@ -869,6 +845,7 @@ def run_scan(
                 mid = book.mid if book is not None else None
                 spread = book.spread if book is not None else None
                 depth_at_bid = book.depth_at_best_bid if book is not None else None
+                tick_size = book.tick_size if book is not None else None
 
                 decision: BracketDecision | None = None
                 if book_error is not None:
@@ -930,6 +907,7 @@ def run_scan(
                     mid=mid,
                     spread=spread,
                     depth_at_bid=depth_at_bid,
+                    tick_size=tick_size,
                     qualifies=qualifies,
                     reason_rejected=reason_rejected,
                 )

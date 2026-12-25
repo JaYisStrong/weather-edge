@@ -53,6 +53,13 @@ from wedge.metar import (
     fetch_observations,
     observed_high,
 )
+from wedge.rules import high_matches_bounds
+from wedge.runtime import (
+    coerce_utc_datetime as _coerce_utc_datetime,
+    decode_json_array as _decode_json_array,
+    log_struct as _log_struct,
+    metar_hours_needed as _metar_hours_needed,
+)
 from wedge.stations import STATIONS, Station
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
@@ -97,37 +104,6 @@ class SettleSummary:
     paper_trade_wins: int = 0
     paper_trade_losses: int = 0
     net_pnl_usd: Decimal = _ZERO
-
-
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
-
-
-def _coerce_utc_datetime(now: datetime | str | None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if isinstance(now, str):
-        raw = now[:-1] + "+00:00" if now.endswith("Z") else now
-        dt = datetime.fromisoformat(raw)
-    elif isinstance(now, datetime):
-        dt = now
-    else:
-        raise TypeError(f"now must be datetime, str, or None; got {type(now).__name__}")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _decode_json_array(raw: Any, field: str) -> list[Any]:
-    if isinstance(raw, str):
-        value = json.loads(raw)
-    elif isinstance(raw, list):
-        value = raw
-    else:
-        raise ValueError(f"{field} must be a JSON-encoded array or list")
-    if not isinstance(value, list):
-        raise ValueError(f"{field} decoded to {type(value).__name__}, expected list")
-    return value
 
 
 def _is_true(value: Any) -> bool:
@@ -360,20 +336,7 @@ def high_matches_bracket(
     observed_high: int | float | Decimal | None,
 ) -> bool:
     """Check whether a station-unit observed high falls in a winning bracket."""
-    if observed_high is None:
-        return False
-    value = Decimal(str(observed_high))
-    if bracket.kind == "lower":
-        return bracket.high is not None and value <= Decimal(bracket.high)
-    if bracket.kind == "upper":
-        return bracket.low is not None and value >= Decimal(bracket.low)
-    if bracket.kind == "closed":
-        return (
-            bracket.low is not None
-            and bracket.high is not None
-            and Decimal(bracket.low) <= value <= Decimal(bracket.high)
-        )
-    return False
+    return high_matches_bounds(bracket.kind, bracket.low, bracket.high, observed_high)
 
 
 def _open_orders_for_market(conn: sqlite3.Connection, market_id: int) -> list[int]:
@@ -445,21 +408,6 @@ def _settled_paper_pnl(conn: sqlite3.Connection) -> tuple[int, int, Decimal]:
             losses += 1
             net -= cost
     return wins, losses, net
-
-
-def _metar_hours_needed(
-    station: Station,
-    target_date_local: str,
-    now_dt: datetime,
-) -> int:
-    """Choose enough recent METAR hours to cover the station-local target day."""
-    target = date.fromisoformat(target_date_local)
-    start_local = datetime.combine(target, time.min, tzinfo=station.zone)
-    start_utc = start_local.astimezone(timezone.utc)
-    elapsed_hours = (now_dt - start_utc).total_seconds() / 3600.0
-    if elapsed_hours <= 0:
-        return 24
-    return max(24, int(elapsed_hours) + 6)
 
 
 def _resolve_metar_high(

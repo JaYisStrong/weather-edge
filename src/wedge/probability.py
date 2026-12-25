@@ -241,10 +241,6 @@ def truncate_probabilities_for_running_max(
     )
 
 
-# Short alias for callers that prefer the concise name.
-truncate_for_running_max = truncate_probabilities_for_running_max
-
-
 @dataclass(frozen=True, slots=True)
 class ForecastDistribution:
     """Result of one model prediction for a station/day bracket set.

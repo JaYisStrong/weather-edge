@@ -546,9 +546,6 @@ def parse_scan_log_status(
     )
 
 
-read_scan_log_status = parse_scan_log_status
-
-
 # --------------------------------------------------------------------------
 # Pure query / preparation functions
 # --------------------------------------------------------------------------
@@ -716,7 +713,7 @@ def query_bracket_ladder(
     bracket_rows = conn.execute(
         """
         SELECT b.id AS bracket_id, b.label, b.low, b.high, b.kind,
-               sr.p_model, sr.best_bid, sr.best_ask, sr.mid,
+               sr.p_model, sr.best_bid, sr.best_ask, sr.mid, sr.tick_size,
                sr.qualifies, sr.reason_rejected,
                po.limit_price AS order_limit_price
         FROM brackets b
@@ -742,11 +739,12 @@ def query_bracket_ladder(
         best_bid = _decimal(row["best_bid"])
         best_ask = _decimal(row["best_ask"])
         mid = _decimal(row["mid"])
+        tick_size = _decimal(row["tick_size"]) or DEFAULT_TICK_SIZE
         order_limit = _decimal(row["order_limit_price"])
         if order_limit is not None:
             bid = order_limit
         elif best_bid is not None and best_ask is not None:
-            bid = maker_bid(best_bid, best_ask, DEFAULT_TICK_SIZE)
+            bid = maker_bid(best_bid, best_ask, tick_size)
         else:
             bid = None
         market_implied = mid if mid is not None else best_bid
@@ -1119,15 +1117,6 @@ def load_dashboard_data(
         )
     finally:
         conn.close()
-
-
-# Friendly aliases for callers that prefer ``get_*``/``prepare_*_data`` names.
-get_kpis = query_kpis
-get_city_days = query_city_days
-get_bracket_ladder = query_bracket_ladder
-get_paper_orders = query_paper_orders
-prepare_reliability_data = prepare_reliability_curve
-prepare_edge_bucket_data = prepare_edge_buckets
 
 
 def load_bracket_ladder(

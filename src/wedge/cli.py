@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 from wedge.calibration import compute_report, format_report
 from wedge.db import connect, init_db
@@ -20,15 +18,12 @@ from wedge.runtime import (
     configure_logging,
     flock_with_wait,
     lock_path_for_db,
+    log_struct as _log_struct,
     non_blocking_flock,
 )
 from wedge.settle import SettleSummary, run_settlement
 
 logger = logging.getLogger("wedge.cli")
-
-
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
 
 
 def _positive_int(value: str) -> int:

@@ -45,6 +45,8 @@ from wedge.config import (
     USER_AGENT,
 )
 from wedge.db import Observation, insert_observation, to_utc_iso
+from wedge.runtime import coerce_utc_datetime as _coerce_utc_datetime
+from wedge.runtime import log_struct as _log_struct
 from wedge.stations import Station, get_station
 
 METAR_BASE_URL = "https://aviationweather.gov"
@@ -84,29 +86,10 @@ class ParsedMetar:
     is_speci: bool
 
 
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
-
-
 def _as_decimal(value: Decimal | int | float | str) -> Decimal:
     if isinstance(value, Decimal):
         return value
     return Decimal(str(value))
-
-
-def _coerce_utc_datetime(now: datetime | str | None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if isinstance(now, str):
-        raw = now[:-1] + "+00:00" if now.endswith("Z") else now
-        dt = datetime.fromisoformat(raw)
-    elif isinstance(now, datetime):
-        dt = now
-    else:
-        raise TypeError(f"now must be datetime, str, or None; got {type(now).__name__}")
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 # --------------------------------------------------------------------------
@@ -592,9 +575,3 @@ def running_high_from_observations(
                 reported_temperature(obs.temp_c, station_obj.unit)
             )
     return max(reported_values) if reported_values else None
-
-
-# Friendly aliases for callers that prefer the longer names.
-fetch_metar = fetch_observations
-compute_observed_high = observed_high
-compute_running_high = running_observed_high

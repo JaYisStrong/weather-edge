@@ -143,14 +143,29 @@ def test_init_db_adds_running_max_column_to_legacy_v1_db(tmp_path):
                 n_ecmwf        INTEGER NOT NULL,
                 n_gfs          INTEGER NOT NULL
             );
+            CREATE TABLE scan_rows (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id         INTEGER NOT NULL,
+                bracket_id      INTEGER NOT NULL,
+                p_model         REAL,
+                best_bid        TEXT,
+                best_ask        TEXT,
+                mid             TEXT,
+                spread          TEXT,
+                depth_at_bid    TEXT,
+                qualifies       INTEGER NOT NULL,
+                reason_rejected TEXT
+            );
             PRAGMA user_version = 1;
             """
         )
         c.commit()
         init_db(c)
         init_db(c)  # idempotent
-        cols = {row[1] for row in c.execute("PRAGMA table_info(forecast_runs)").fetchall()}
-        assert "running_max" in cols
+        fr_cols = {row[1] for row in c.execute("PRAGMA table_info(forecast_runs)").fetchall()}
+        sr_cols = {row[1] for row in c.execute("PRAGMA table_info(scan_rows)").fetchall()}
+        assert "running_max" in fr_cols
+        assert "tick_size" in sr_cols
     finally:
         c.close()
 

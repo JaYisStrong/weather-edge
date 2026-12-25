@@ -53,6 +53,7 @@ from wedge.rules import (
     parse_bracket_label,
     rules_hash as compute_rules_hash,
 )
+from wedge.runtime import decode_json_array, log_struct as _log_struct
 from wedge.stations import STATIONS, Station
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
@@ -117,11 +118,6 @@ _TITLE_CITY_RE = re.compile(r"highest temperature in (.+?) on ", re.IGNORECASE)
 _PAREN_ICAO_RE = re.compile(r"\(([A-Z]{4})\)")
 
 
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    """Emit a structured JSON-suffixed log line."""
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
-
-
 # --------------------------------------------------------------------------
 # Parsed shapes
 # --------------------------------------------------------------------------
@@ -183,18 +179,10 @@ class IngestResult:
 
 def _decode_json_array(raw: Any, field: str) -> list[Any]:
     """Decode a Gamma field that is either a JSON-encoded string or a list."""
-    if isinstance(raw, str):
-        try:
-            value = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise GammaParseError(f"{field} is not valid JSON: {raw!r}") from exc
-    elif isinstance(raw, list):
-        value = raw
-    else:
-        raise GammaParseError(f"{field} must be JSON string or list, got {type(raw).__name__}")
-    if not isinstance(value, list):
-        raise GammaParseError(f"{field} must decode to a list, got {type(value).__name__}")
-    return value
+    try:
+        return decode_json_array(raw, field)
+    except ValueError as exc:
+        raise GammaParseError(str(exc)) from exc
 
 
 def _yes_token_id(market: dict[str, Any]) -> tuple[list[str], list[str], str]:

@@ -19,7 +19,6 @@ All prices and sizes are handled as :class:`decimal.Decimal`.
 
 from __future__ import annotations
 
-import json
 import logging
 import time as time_module
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ from wedge.config import (
     HTTP_TIMEOUT_SECONDS,
     USER_AGENT,
 )
+from wedge.runtime import log_struct as _log_struct
 
 CLOB_BOOK_URL = "https://clob.polymarket.com/book"
 DEFAULT_TICK_SIZE = Decimal("0.01")
@@ -112,10 +112,6 @@ class OrderBook:
     @property
     def depth_at_best_ask(self) -> Decimal:
         return self.asks[0].size if self.asks else Decimal(0)
-
-
-def _log_struct(log: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    log.log(level, "%s %s", event, json.dumps(fields, sort_keys=True, default=str))
 
 
 def _parse_decimal(value: Any, field: str) -> Decimal:
