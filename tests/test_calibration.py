@@ -539,6 +539,104 @@ def test_sigma_rmse_versus_sigma_final_and_mismatch_count(conn):
     assert diag.realized_rmse == pytest.approx(2.0)
 
 
+def test_diagnostics_split_by_unit_fahrenheit_and_celsius(conn):
+    # F market 1: observed 52, mu 50, sigma 1.5 -> bias +2.0
+    mf1 = new_market(conn, "diag-f1", icao="KLGA", unit="F", target_date_local="2026-12-21")
+    bf1 = add_bracket(conn, mf1, "tok-f1", low=52, high=53)
+    sf1 = add_scan(conn, mf1, forecast=(50.0, 1.5))
+    add_row(conn, sf1, bf1)
+    settle(conn, bf1, "yes", observed_high=52.0)
+
+    # F market 2: observed 46, mu 45, sigma 2.5 -> bias +1.0
+    mf2 = new_market(conn, "diag-f2", icao="KORD", unit="F", target_date_local="2026-12-22")
+    bf2 = add_bracket(conn, mf2, "tok-f2", low=46, high=47)
+    sf2 = add_scan(conn, mf2, forecast=(45.0, 2.5))
+    add_row(conn, sf2, bf2)
+    settle(conn, bf2, "yes", observed_high=46.0)
+
+    # C market: observed 10, mu 9, sigma 0.8 -> bias +1.0
+    mc1 = new_market(conn, "diag-c1", icao="EGLC", city="London", unit="C", target_date_local="2026-12-21")
+    bc1 = add_bracket(conn, mc1, "tok-c1", label="10°C", low=10, high=10)
+    sc1 = add_scan(conn, mc1, forecast=(9.0, 0.8))
+    add_row(conn, sc1, bc1)
+    settle(conn, bc1, "yes", observed_high=10.0)
+
+    report = compute_report(conn)
+    by_unit = {u.unit: u for u in report.diagnostics.by_unit}
+    assert set(by_unit) == {"F", "C"}
+
+    f_diag = by_unit["F"]
+    assert f_diag.settled_city_days == 2
+    assert f_diag.sigma_days == 2
+    assert f_diag.mean_sigma_final == pytest.approx(2.0)
+    assert f_diag.mean_bias == pytest.approx(1.5)
+    assert f_diag.realized_rmse == pytest.approx(math.sqrt((4.0 + 1.0) / 2.0))
+
+    c_diag = by_unit["C"]
+    assert c_diag.settled_city_days == 1
+    assert c_diag.sigma_days == 1
+    assert c_diag.mean_sigma_final == pytest.approx(0.8)
+    assert c_diag.mean_bias == pytest.approx(1.0)
+    assert c_diag.realized_rmse == pytest.approx(1.0)
+
+    text = format_report(report)
+    assert "[F] days=2" in text
+    assert "mean_bias (obs-mu): +1.5000" in text
+    assert "[C] days=1" in text
+    assert "mean_bias (obs-mu): +1.0000" in text
+
+
+def test_paper_pnl_reports_clean_totals_excluding_collapsed_ask_fills(conn):
+    m = new_market(conn, "pnl-clean-event")
+    b_win = add_bracket(conn, m, "tok-win", label="50°F to 51°F", low=50, high=51)
+    b_bad = add_bracket(conn, m, "tok-bad", label="52°F to 53°F", low=52, high=53)
+    scan_id = add_scan(conn, m)
+    r_win = add_row(conn, scan_id, b_win, p_model=0.35)
+    r_bad = add_row(conn, scan_id, b_bad, p_model=0.45)
+
+    # Normal fill: cost 0.20 * 5 = $1.00, wins -> +$4.00
+    insert_paper_order(
+        conn,
+        scan_row_id=r_win,
+        limit_price=Decimal("0.20"),
+        shares=Decimal("5"),
+        status="filled",
+        created_at="2026-12-21T22:00:00Z",
+        filled_at="2026-12-21T22:30:00Z",
+        fill_basis="best_ask=0.19<=limit=0.20",
+    )
+    # Pre-fix collapsed ask fill: cost 0.34 * 5 = $1.70, loses -> -$1.70
+    insert_paper_order(
+        conn,
+        scan_row_id=r_bad,
+        limit_price=Decimal("0.34"),
+        shares=Decimal("5"),
+        status="filled",
+        created_at="2026-12-21T22:00:00Z",
+        filled_at="2026-12-21T22:30:00Z",
+        fill_basis="best_ask=0.001<=limit=0.34",
+    )
+    settle(conn, b_win, "yes", observed_high=50.0)
+    settle(conn, b_bad, "no", observed_high=50.0)
+
+    report = compute_report(conn)
+    paper = report.paper
+    assert paper.filled_orders == 2
+    assert paper.total_filled_cost == Decimal("2.70")
+    assert paper.realized_net_pnl == Decimal("2.30")
+    assert paper.collapsed_ask_fills == 1
+    assert paper.clean_filled_orders == 1
+    assert paper.clean_wins == 1
+    assert paper.clean_losses == 0
+    assert paper.clean_total_filled_cost == Decimal("1.00")
+    assert paper.clean_realized_net_pnl == Decimal("4.00")
+    assert paper.clean_roi_pct == Decimal("400.00")
+
+    text = format_report(report)
+    assert "Excl. collapsed-ask fills (<0.03): 1 filled (excluded: 1)" in text
+    assert "net P&L: $4.00" in text
+
+
 def test_partial_settlement_market_is_excluded_entirely(conn):
     market_id = new_market(conn, "partial-event")
     b0 = add_bracket(conn, market_id, "partial-tok-0", low=50, high=51)

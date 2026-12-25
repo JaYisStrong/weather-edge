@@ -114,6 +114,47 @@ def test_init_db_rejects_future_schema_version(conn):
         init_db(conn)
 
 
+def test_init_db_enables_wal_mode_on_file_db(tmp_path):
+    db_path = tmp_path / "wal.db"
+    c = connect(db_path)
+    try:
+        init_db(c)
+        mode = c.execute("PRAGMA journal_mode").fetchone()[0]
+        assert str(mode).lower() == "wal"
+    finally:
+        c.close()
+
+
+def test_init_db_adds_running_max_column_to_legacy_v1_db(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    c = connect(db_path)
+    try:
+        c.executescript(
+            """
+            CREATE TABLE forecast_runs (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id        INTEGER NOT NULL,
+                market_id      INTEGER NOT NULL,
+                fetched_at     TEXT    NOT NULL,
+                model_run_time TEXT,
+                mu             REAL    NOT NULL,
+                sigma_ens      REAL    NOT NULL,
+                sigma_final    REAL    NOT NULL,
+                n_ecmwf        INTEGER NOT NULL,
+                n_gfs          INTEGER NOT NULL
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+        c.commit()
+        init_db(c)
+        init_db(c)  # idempotent
+        cols = {row[1] for row in c.execute("PRAGMA table_info(forecast_runs)").fetchall()}
+        assert "running_max" in cols
+    finally:
+        c.close()
+
+
 def test_connect_enables_foreign_keys(conn):
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
@@ -357,6 +398,7 @@ def test_forecast_run_and_scan_rows_flow(conn):
     assert run.scan_id == scan_id and run.market_id == mid
     assert run.mu == 36.4
     assert run.model_run_time == "2026-12-21T12:00:00Z"
+    assert run.running_max is None
     assert [r.id for r in list_forecast_runs(conn, scan_id)] == [run_id]
 
     row_ok = insert_scan_row(

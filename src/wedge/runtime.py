@@ -9,12 +9,13 @@ from __future__ import annotations
 import errno
 import fcntl
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import sqlite3
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -24,6 +25,10 @@ from wedge import config
 
 _BACKUP_RE = re.compile(r"^wedge_(\d{4}-\d{2}-\d{2})\.db$")
 _MANAGED_HANDLER_ATTR = "_wedge_managed_file_handler"
+LOG_MAX_BYTES = 5_000_000
+LOG_BACKUP_COUNT = 3
+LOCK_WAIT_TIMEOUT_SECONDS = 90.0
+LOCK_POLL_INTERVAL_SECONDS = 2.0
 
 
 class _UtcFormatter(logging.Formatter):
@@ -60,14 +65,19 @@ def configure_logging(
         if not getattr(handler, _MANAGED_HANDLER_ATTR, False):
             continue
         if (
-            isinstance(handler, logging.FileHandler)
+            isinstance(handler, RotatingFileHandler)
             and handler.baseFilename == resolved
         ):
             return wedge_logger
         wedge_logger.removeHandler(handler)
         handler.close()
 
-    handler = logging.FileHandler(path, encoding="utf-8")
+    handler = RotatingFileHandler(
+        path,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     handler.setLevel(level)
     handler.setFormatter(
         _UtcFormatter(
@@ -109,6 +119,62 @@ def non_blocking_flock(lock_path: str | Path) -> Iterator[bool]:
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
                 raise
+        if acquired:
+            try:
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"{os.getpid()}\n")
+                handle.flush()
+            except OSError:
+                pass
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+@contextmanager
+def flock_with_wait(
+    lock_path: str | Path,
+    *,
+    timeout_seconds: float = LOCK_WAIT_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = LOCK_POLL_INTERVAL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Iterator[bool]:
+    """Acquire an exclusive ``flock``, polling up to ``timeout_seconds``.
+
+    Yields ``True`` when acquired and ``False`` if the lock remained busy for
+    the full timeout window.
+    """
+    if timeout_seconds < 0:
+        raise ValueError("timeout_seconds must be non-negative")
+    if poll_interval_seconds <= 0:
+        raise ValueError("poll_interval_seconds must be positive")
+
+    path = Path(lock_path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    acquired = False
+    deadline = monotonic() + timeout_seconds
+    try:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(poll_interval_seconds, remaining))
+
         if acquired:
             try:
                 handle.seek(0)

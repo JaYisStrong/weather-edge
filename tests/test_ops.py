@@ -1,9 +1,12 @@
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import plistlib
 import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
@@ -12,7 +15,10 @@ from wedge.cli import build_parser, main
 from wedge.config import PROJECT_ROOT
 from wedge.paper import ScanSummary
 from wedge.runtime import (
+    LOG_BACKUP_COUNT,
+    LOG_MAX_BYTES,
     backup_database,
+    flock_with_wait,
     lock_path_for_db,
     non_blocking_flock,
 )
@@ -53,10 +59,7 @@ def test_backup_parser_defaults_and_options():
     assert args.backup_dir == "/tmp/backups"
 
 
-@pytest.mark.parametrize("command", ["scan", "settle"])
-def test_locked_command_exits_cleanly_when_lock_busy(
-    tmp_path, monkeypatch, capsys, command
-):
+def test_scan_exits_cleanly_when_lock_busy(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "nested" / "wedge.db"
     lock_path = lock_path_for_db(db_path)
     log_path = tmp_path / "logs" / "wedge.log"
@@ -66,15 +69,11 @@ def test_locked_command_exits_cleanly_when_lock_busy(
     def fail_scan(*args, **kwargs):
         raise AssertionError("run_scan should not run while the lock is held")
 
-    def fail_settle(*args, **kwargs):
-        raise AssertionError("run_settlement should not run while the lock is held")
-
     monkeypatch.setattr(cli, "run_scan", fail_scan)
-    monkeypatch.setattr(cli, "run_settlement", fail_settle)
 
     with non_blocking_flock(lock_path) as acquired:
         assert acquired is True
-        assert main([command, "--db", str(db_path)]) == 0
+        assert main(["scan", "--db", str(db_path)]) == 0
 
     out = capsys.readouterr().out
     assert "lock busy" in out
@@ -82,7 +81,109 @@ def test_locked_command_exits_cleanly_when_lock_busy(
     assert not db_path.exists()
     log_text = log_path.read_text(encoding="utf-8")
     assert "command_lock_busy" in log_text
+    assert '"command": "scan"' in log_text
+
+
+@pytest.mark.parametrize("command", ["settle", "backup"])
+def test_settle_and_backup_return_nonzero_when_lock_wait_times_out(
+    tmp_path, monkeypatch, capsys, command
+):
+    db_path = tmp_path / "data" / "wedge.db"
+    _make_marker_db(db_path)
+    lock_path = lock_path_for_db(db_path)
+    log_path = tmp_path / "logs" / "wedge.log"
+    monkeypatch.setattr(runtime.config, "LOG_PATH", log_path)
+    _enable_explicit_test_file_logging(monkeypatch, log_path)
+    monkeypatch.setattr(cli, "LOCK_WAIT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(cli, "LOCK_POLL_INTERVAL_SECONDS", 0.01)
+
+    def fail_settle(*args, **kwargs):
+        raise AssertionError("run_settlement should not run while lock times out")
+
+    def fail_backup(*args, **kwargs):
+        raise AssertionError("backup_database should not run while lock times out")
+
+    monkeypatch.setattr(cli, "run_settlement", fail_settle)
+    monkeypatch.setattr(cli, "backup_database", fail_backup)
+
+    with non_blocking_flock(lock_path) as acquired:
+        assert acquired is True
+        assert main([command, "--db", str(db_path)]) == 1
+
+    out = capsys.readouterr().out
+    assert "lock busy" in out
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "command_lock_busy" in log_text
     assert f'"command": "{command}"' in log_text
+
+
+def test_flock_with_wait_acquires_after_lock_released(tmp_path):
+    lock_path = tmp_path / "wedge.db.lock"
+    released = threading.Event()
+
+    def hold_briefly():
+        with non_blocking_flock(lock_path) as acquired:
+            assert acquired is True
+            released.set()
+            time.sleep(0.08)
+
+    thread = threading.Thread(target=hold_briefly)
+    thread.start()
+    released.wait(timeout=1.0)
+
+    try:
+        with flock_with_wait(
+            lock_path, timeout_seconds=1.0, poll_interval_seconds=0.01
+        ) as acquired:
+            assert acquired is True
+    finally:
+        thread.join(timeout=1.0)
+
+
+def test_settle_waits_for_lock_then_succeeds(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "data" / "wedge.db"
+    lock_path = lock_path_for_db(db_path)
+    log_path = tmp_path / "logs" / "wedge.log"
+    monkeypatch.setattr(runtime.config, "LOG_PATH", log_path)
+    _enable_explicit_test_file_logging(monkeypatch, log_path)
+    monkeypatch.setattr(cli, "LOCK_WAIT_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(cli, "LOCK_POLL_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        cli,
+        "run_settlement",
+        lambda conn, **kwargs: SettleSummary(graded_at="2026-12-25T17:00:00Z"),
+    )
+
+    released = threading.Event()
+
+    def hold_briefly():
+        with non_blocking_flock(lock_path) as acquired:
+            assert acquired is True
+            released.set()
+            time.sleep(0.05)
+
+    thread = threading.Thread(target=hold_briefly)
+    thread.start()
+    released.wait(timeout=1.0)
+    try:
+        assert main(["settle", "--db", str(db_path)]) == 0
+    finally:
+        thread.join(timeout=1.0)
+
+    assert "wedge settle:" in capsys.readouterr().out
+
+
+def test_configure_logging_uses_rotating_file_handler(tmp_path):
+    log_path = tmp_path / "logs" / "wedge.log"
+    wedge_logger = runtime.configure_logging(log_path)
+    managed = [
+        h for h in wedge_logger.handlers if getattr(h, "_wedge_managed_file_handler", False)
+    ]
+    assert len(managed) == 1
+    handler = managed[0]
+    assert isinstance(handler, RotatingFileHandler)
+    assert handler.maxBytes == LOG_MAX_BYTES == 5_000_000
+    assert handler.backupCount == LOG_BACKUP_COUNT == 3
 
 
 def test_scan_zero_markets_logs_warning_to_file_and_caplog(

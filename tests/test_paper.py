@@ -588,22 +588,30 @@ def test_valid_ask_fills_passively_at_limit_price(conn, caplog):
 # --------------------------------------------------------------------------
 
 
-def test_open_order_expires_to_unfilled_once_local_target_date_passes(conn):
+def test_open_order_expires_to_unfilled_once_local_target_date_passes(conn, caplog):
     state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
     run_scan_mocked(conn, state, T_SCAN_1)
     order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
     assert get_paper_order(conn, order_id).status == "open"
+    forecast_calls_before = state["forecast_calls"]
+    clob_calls_before = len(state["clob_calls"])
 
     # 06:00Z on Dec 22 is 01:00 local in New York on Dec 22 > target 2026-12-21.
-    # Book ask 0.22 > limit 0.21 so fill rule does not trigger.
+    # Past-day check must expire open orders immediately without creating a
+    # scan row or calling Open-Meteo / CLOB.
     past_date = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
-    second = run_scan_mocked(conn, state, past_date)
+    with caplog.at_level(logging.INFO, logger="wedge.paper"):
+        second = run_scan_mocked(conn, state, past_date)
 
     assert second.scan_bucket == "2026-12-22T06:00:00Z"
+    assert second.markets_scanned == 0
+    assert second.brackets_logged == 0
     assert second.fills_updated == 1
     assert second.orders_filled == 0
     assert second.orders_expired == 1
     assert second.new_orders_placed == 0
+    assert state["forecast_calls"] == forecast_calls_before
+    assert len(state["clob_calls"]) == clob_calls_before
 
     expired = get_paper_order(conn, order_id)
     assert expired.status == "unfilled"
@@ -611,11 +619,75 @@ def test_open_order_expires_to_unfilled_once_local_target_date_passes(conn):
     assert expired.fill_basis is None
 
     market = get_market_by_event_id(conn, "1585808")
-    scan2 = get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket)
-    target_row = scan_rows_by_label(conn, scan2.id)[TARGET_LABEL]
-    assert target_row.qualifies is False
-    assert target_row.reason_rejected == "market_expired"
+    assert get_scan(conn, market_id=market.id, scan_bucket=second.scan_bucket) is None
+    assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+    expired_events = structured_paper_events(caplog, "scan_market_expired_local_date")
+    assert len(expired_events) == 1
+    assert expired_events[0]["event_id"] == "1585808"
+    assert expired_events[0]["market_id"] == market.id
+    assert expired_events[0]["orders_expired"] == 1
+
+
+def test_partial_scan_bucket_resumes_missing_brackets_without_duplicating_forecast(conn):
+    market, brackets = ingest_market_fixture(conn, NYC_EVENT)
+    assert len(brackets) == 11
+    scan_bucket = floor_scan_bucket(T_SCAN_1)
+    scan_id = get_or_create_scan_for_seed(conn, market.id, scan_bucket, "2026-12-21T23:47:00Z")
+    # Simulate an interrupted scan that logged only 3 of 11 brackets.
+    for bracket in brackets[:3]:
+        insert_scan_row(
+            conn,
+            scan_id=scan_id,
+            bracket_id=bracket.id,
+            p_model=0.05,
+            qualifies=False,
+            reason_rejected="empty_book",
+        )
+
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.markets_skipped_idempotent == 0
+    assert summary.markets_scanned == 1
+    assert summary.brackets_logged == 8
+    rows = list_scan_rows(conn, scan_id)
+    assert len(rows) == 11
+    assert {r.bracket_id for r in rows} == {b.id for b in brackets}
+    assert len(list_forecast_runs(conn, scan_id)) == 1
+    # Only the 8 missing brackets should trigger CLOB calls.
+    assert len(state["clob_calls"]) == 8
+
+    # Once all 11 brackets are present, a third run skips idempotently.
+    third = run_scan_mocked(conn, state, T_SCAN_1)
+    assert third.markets_skipped_idempotent == 1
+    assert third.markets_scanned == 0
+    assert third.brackets_logged == 0
+    assert len(list_forecast_runs(conn, scan_id)) == 1
+
+
+def test_unsupported_events_log_at_debug_and_increment_summary_count(conn, caplog):
+    unsupported = {
+        "id": "quake-1",
+        "slug": "major-earthquake-2026",
+        "title": "Major earthquake in 2026?",
+        "description": "Unrelated weather event.",
+        "markets": [],
+    }
+    state = make_state(events=[unsupported, copy.deepcopy(NYC_EVENT)])
+
+    with caplog.at_level(logging.DEBUG, logger="wedge.paper"):
+        summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.unsupported_events_skipped == 1
+    assert summary.markets_scanned == 1
+    skipped_records = [
+        r for r in caplog.records
+        if r.name == "wedge.paper" and "scan_event_skipped" in r.getMessage()
+    ]
+    assert len(skipped_records) == 1
+    assert skipped_records[0].levelno == logging.DEBUG
 
 
 @pytest.mark.parametrize("close_level", ["event", "market"])

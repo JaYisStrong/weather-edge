@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS forecast_runs (
     sigma_ens      REAL    NOT NULL,
     sigma_final    REAL    NOT NULL,
     n_ecmwf        INTEGER NOT NULL,
-    n_gfs          INTEGER NOT NULL
+    n_gfs          INTEGER NOT NULL,
+    running_max    REAL
 );
 
 CREATE TABLE IF NOT EXISTS scan_rows (
@@ -182,6 +183,7 @@ class ForecastRun:
     sigma_final: float
     n_ecmwf: int
     n_gfs: int
+    running_max: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,19 +245,34 @@ def connect(db_path: str | Path = ":memory:") -> sqlite3.Connection:
     return conn
 
 
+def _ensure_forecast_running_max_column(conn: sqlite3.Connection) -> None:
+    """Idempotently add nullable ``running_max`` to ``forecast_runs``."""
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(forecast_runs)").fetchall()
+    }
+    if "running_max" not in columns:
+        conn.execute("ALTER TABLE forecast_runs ADD COLUMN running_max REAL")
+        conn.commit()
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Create the schema if missing. Safe to call repeatedly.
 
+    Enables WAL journal mode on file-backed databases so read-only readers
+    (such as the dashboard) do not block or get blocked by active writers.
     Versioned through ``PRAGMA user_version`` so future phases can append
     migrations without recreating tables.
     """
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == 0:
         conn.executescript(_SCHEMA_V1)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
     elif version == SCHEMA_VERSION:
+        _ensure_forecast_running_max_column(conn)
         return
     elif version > SCHEMA_VERSION:
         raise RuntimeError(
@@ -360,6 +377,7 @@ def _forecast_run(row: sqlite3.Row) -> ForecastRun:
         sigma_final=row["sigma_final"],
         n_ecmwf=row["n_ecmwf"],
         n_gfs=row["n_gfs"],
+        running_max=row["running_max"],
     )
 
 
@@ -592,13 +610,14 @@ def insert_forecast_run(
     sigma_final: float,
     n_ecmwf: int,
     n_gfs: int,
+    running_max: float | None = None,
 ) -> int:
     cur = conn.execute(
         """
         INSERT INTO forecast_runs
             (scan_id, market_id, fetched_at, model_run_time, mu, sigma_ens,
-             sigma_final, n_ecmwf, n_gfs)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             sigma_final, n_ecmwf, n_gfs, running_max)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             scan_id,
@@ -610,6 +629,7 @@ def insert_forecast_run(
             sigma_final,
             n_ecmwf,
             n_gfs,
+            running_max,
         ),
     )
     conn.commit()

@@ -14,8 +14,11 @@ from wedge.calibration import compute_report, format_report
 from wedge.db import connect, init_db
 from wedge.paper import ScanSummary, run_scan
 from wedge.runtime import (
+    LOCK_POLL_INTERVAL_SECONDS,
+    LOCK_WAIT_TIMEOUT_SECONDS,
     backup_database,
     configure_logging,
+    flock_with_wait,
     lock_path_for_db,
     non_blocking_flock,
 )
@@ -87,6 +90,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             brackets_logged=summary.brackets_logged,
             fills_updated=summary.fills_updated,
             new_orders_placed=summary.new_orders_placed,
+            unsupported_events_skipped=summary.unsupported_events_skipped,
         )
         if summary.markets_seen == 0:
             _log_struct(
@@ -121,10 +125,14 @@ def cmd_settle(args: argparse.Namespace) -> int:
     _ensure_db_parent(args.db)
     configure_logging()
     lock_path = lock_path_for_db(args.db)
-    with non_blocking_flock(lock_path) as acquired:
+    with flock_with_wait(
+        lock_path,
+        timeout_seconds=LOCK_WAIT_TIMEOUT_SECONDS,
+        poll_interval_seconds=LOCK_POLL_INTERVAL_SECONDS,
+    ) as acquired:
         if not acquired:
             _log_lock_busy("settle", args, lock_path)
-            return 0
+            return 1
         conn = connect(Path(args.db).expanduser() if args.db != ":memory:" else args.db)
         try:
             init_db(conn)
@@ -164,27 +172,36 @@ def cmd_backup(args: argparse.Namespace) -> int:
         return 2
 
     source_path = Path(args.db).expanduser()
-    conn = connect(source_path)
-    try:
-        init_db(conn)
-    finally:
-        conn.close()
+    lock_path = lock_path_for_db(args.db)
+    with flock_with_wait(
+        lock_path,
+        timeout_seconds=LOCK_WAIT_TIMEOUT_SECONDS,
+        poll_interval_seconds=LOCK_POLL_INTERVAL_SECONDS,
+    ) as acquired:
+        if not acquired:
+            _log_lock_busy("backup", args, lock_path)
+            return 1
+        conn = connect(source_path)
+        try:
+            init_db(conn)
+        finally:
+            conn.close()
 
-    backup_dir_arg = getattr(args, "backup_dir", None)
-    backup_dir = (
-        Path(backup_dir_arg).expanduser()
-        if backup_dir_arg
-        else source_path.parent / "backups"
-    )
-    result = backup_database(source_path, backup_dir)
-    _log_struct(
-        logger,
-        logging.INFO,
-        "backup_complete",
-        source=str(source_path),
-        backup=str(result.backup_path),
-        pruned=len(result.pruned),
-    )
+        backup_dir_arg = getattr(args, "backup_dir", None)
+        backup_dir = (
+            Path(backup_dir_arg).expanduser()
+            if backup_dir_arg
+            else source_path.parent / "backups"
+        )
+        result = backup_database(source_path, backup_dir)
+        _log_struct(
+            logger,
+            logging.INFO,
+            "backup_complete",
+            source=str(source_path),
+            backup=str(result.backup_path),
+            pruned=len(result.pruned),
+        )
     print(
         f"wedge backup: snapshot {result.backup_path} "
         f"(pruned {len(result.pruned)} old backups)"

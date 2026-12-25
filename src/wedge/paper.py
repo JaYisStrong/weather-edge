@@ -61,6 +61,7 @@ from wedge.db import (
     insert_paper_order,
     insert_scan_row,
     list_brackets,
+    list_forecast_runs,
     list_scan_rows,
     to_utc_iso,
     update_paper_order_fill,
@@ -118,6 +119,7 @@ class ScanSummary:
     orders_filled: int = 0
     orders_expired: int = 0
     new_orders_placed: int = 0
+    unsupported_events_skipped: int = 0
 
 
 # --------------------------------------------------------------------------
@@ -540,6 +542,7 @@ def run_scan(
     orders_filled = 0
     orders_expired = 0
     new_orders_placed = 0
+    unsupported_events_skipped = 0
     running_max_cache: dict[str, int | None] = {}
 
     created_clob_client = False
@@ -563,7 +566,16 @@ def run_scan(
 
             try:
                 spec: EventSpec = parse_event(raw_event)
-            except (GammaParseError, UnsupportedEventError) as exc:
+            except UnsupportedEventError as exc:
+                unsupported_events_skipped += 1
+                _log_struct(
+                    log,
+                    logging.DEBUG,
+                    "scan_event_skipped",
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                continue
+            except GammaParseError as exc:
                 _log_struct(
                     log,
                     logging.WARNING,
@@ -574,7 +586,17 @@ def run_scan(
 
             try:
                 ingest_result = ingest_event(conn, raw_event, log=log)
-            except (GammaParseError, UnsupportedEventError) as exc:
+            except UnsupportedEventError as exc:
+                unsupported_events_skipped += 1
+                _log_struct(
+                    log,
+                    logging.DEBUG,
+                    "scan_event_skipped",
+                    event_id=spec.event_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                continue
+            except GammaParseError as exc:
                 _log_struct(
                     log,
                     logging.WARNING,
@@ -609,22 +631,6 @@ def run_scan(
                 )
                 continue
 
-            existing_scan = get_scan(
-                conn, market_id=market.id, scan_bucket=scan_bucket
-            )
-            if existing_scan is not None and list_scan_rows(conn, existing_scan.id):
-                markets_skipped_idempotent += 1
-                _log_struct(
-                    log,
-                    logging.INFO,
-                    "scan_market_skipped",
-                    event_id=market.event_id,
-                    market_id=market.id,
-                    scan_bucket=scan_bucket,
-                    reason="already_scanned",
-                )
-                continue
-
             station = STATIONS.get(market.icao)
             if station is None:
                 markets_failed += 1
@@ -635,6 +641,63 @@ def run_scan(
                     event_id=market.event_id,
                     market_id=market.id,
                     reason=f"unknown_station:{market.icao}",
+                )
+                continue
+
+            brackets: list[Bracket] = list_brackets(conn, market.id)
+            target_date_passed = _target_date_passed(
+                now_dt, station, market.target_date_local
+            )
+            if target_date_passed:
+                market_orders_expired = 0
+                for bracket in brackets:
+                    filled, expired_count = _update_open_orders_for_bracket(
+                        conn,
+                        bracket.id,
+                        market_id=market.id,
+                        book=None,
+                        scanned_at=scanned_at,
+                        expired=True,
+                        log=log,
+                    )
+                    fills_updated += filled + expired_count
+                    orders_filled += filled
+                    orders_expired += expired_count
+                    market_orders_expired += expired_count
+                _log_struct(
+                    log,
+                    logging.INFO,
+                    "scan_market_expired_local_date",
+                    event_id=market.event_id,
+                    market_id=market.id,
+                    icao=market.icao,
+                    target_date_local=market.target_date_local,
+                    orders_expired=market_orders_expired,
+                )
+                continue
+
+            existing_scan = get_scan(
+                conn, market_id=market.id, scan_bucket=scan_bucket
+            )
+            existing_rows = (
+                list_scan_rows(conn, existing_scan.id)
+                if existing_scan is not None
+                else []
+            )
+            logged_bracket_ids = {row.bracket_id for row in existing_rows}
+            if existing_scan is not None and (
+                not brackets
+                or all(b.id in logged_bracket_ids for b in brackets)
+            ):
+                markets_skipped_idempotent += 1
+                _log_struct(
+                    log,
+                    logging.INFO,
+                    "scan_market_skipped",
+                    event_id=market.event_id,
+                    market_id=market.id,
+                    scan_bucket=scan_bucket,
+                    reason="already_scanned",
                 )
                 continue
 
@@ -663,7 +726,6 @@ def run_scan(
                 )
                 continue
 
-            brackets: list[Bracket] = list_brackets(conn, market.id)
             parsed_brackets = [
                 ParsedBracket(
                     low=bracket.low,
@@ -691,6 +753,7 @@ def run_scan(
                 continue
 
             model_probabilities: tuple[Any, ...] = distribution.probabilities
+            running_max_used: float | None = None
             target_date = date.fromisoformat(market.target_date_local)
             local_today = now_dt.astimezone(station.zone).date()
             if target_date == local_today:
@@ -708,6 +771,7 @@ def run_scan(
                     log=log,
                 )
                 if running_max is not None:
+                    running_max_used = float(running_max)
                     truncation = truncate_probabilities_for_running_max(
                         distribution.probabilities,
                         parsed_brackets,
@@ -739,29 +803,29 @@ def run_scan(
                             reason=truncation.fallback_reason,
                         )
 
-            insert_forecast_run(
-                conn,
-                scan_id=scan_id,
-                market_id=market.id,
-                fetched_at=forecast.fetched_at,
-                model_run_time=forecast.model_run_time,
-                mu=distribution.mu,
-                sigma_ens=distribution.sigma_ens,
-                sigma_final=distribution.sigma_final,
-                n_ecmwf=distribution.n_ecmwf,
-                n_gfs=distribution.n_gfs,
-            )
-
-            target_date_passed = _target_date_passed(
-                now_dt, station, market.target_date_local
-            )
+            if not list_forecast_runs(conn, scan_id):
+                insert_forecast_run(
+                    conn,
+                    scan_id=scan_id,
+                    market_id=market.id,
+                    fetched_at=forecast.fetched_at,
+                    model_run_time=forecast.model_run_time,
+                    mu=distribution.mu,
+                    sigma_ens=distribution.sigma_ens,
+                    sigma_final=distribution.sigma_final,
+                    n_ecmwf=distribution.n_ecmwf,
+                    n_gfs=distribution.n_gfs,
+                    running_max=running_max_used,
+                )
 
             for bracket, p_model in zip(brackets, model_probabilities):
+                if bracket.id in logged_bracket_ids:
+                    continue
                 bracket_closed = (
                     market.event_id in closed_event_ids
                     or bracket.token_id_yes in closed_token_ids
                 )
-                expired = target_date_passed or bracket_closed
+                expired = bracket_closed
 
                 book: OrderBook | None = None
                 book_error: str | None = None
@@ -923,4 +987,5 @@ def run_scan(
         orders_filled=orders_filled,
         orders_expired=orders_expired,
         new_orders_placed=new_orders_placed,
+        unsupported_events_skipped=unsupported_events_skipped,
     )

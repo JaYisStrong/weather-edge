@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ _DEFAULT_ITERATIONS = 1000
 _DEFAULT_SEED = 42
 _CONFIDENCE = 0.95
 _RELIABILITY_BINS = 10
+_COLLAPSED_ASK_THRESHOLD = Decimal("0.03")
+_FILL_BASIS_ASK_RE = re.compile(r"(?:^|[;\s,])best_ask=([0-9]+(?:\.[0-9]+)?)")
 
 _BUCKET_ORDER = ("<10%", "10-15%", "15-20%", "20%+")
 _DEFAULT_EDGE_BUCKETS = ("10-15%", "15-20%", "20%+")
@@ -99,6 +102,13 @@ class PaperPerformance:
     realized_net_pnl: Decimal
     roi_pct: Decimal
     mean_time_to_fill_minutes: float | None
+    collapsed_ask_fills: int = 0
+    clean_filled_orders: int = 0
+    clean_wins: int = 0
+    clean_losses: int = 0
+    clean_total_filled_cost: Decimal = _ZERO
+    clean_realized_net_pnl: Decimal = _ZERO
+    clean_roi_pct: Decimal = _ZERO
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +125,18 @@ class EdgeBucket:
 
 
 @dataclass(frozen=True, slots=True)
+class UnitDiagnostics:
+    """Forecast/observation diagnostics for a single native temperature unit."""
+
+    unit: str
+    settled_city_days: int
+    sigma_days: int
+    mean_sigma_final: float | None
+    mean_bias: float | None
+    realized_rmse: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class Diagnostics:
     """Forecast/observation diagnostics over settled city-days."""
 
@@ -123,6 +145,7 @@ class Diagnostics:
     sigma_days: int
     mean_sigma_final: float | None
     realized_rmse: float | None
+    by_unit: tuple[UnitDiagnostics, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +193,7 @@ class _SettledOrder:
     filled_at: str | None
     outcome: str
     p_model: float | None
+    fill_basis: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,7 +528,7 @@ def _load_market_orders(
     rows = conn.execute(
         """
         SELECT po.id, po.limit_price, po.shares, po.status, po.created_at,
-               po.filled_at, s.outcome, sr.p_model
+               po.filled_at, po.fill_basis, s.outcome, sr.p_model
         FROM paper_orders po
         JOIN scan_rows sr ON sr.id = po.scan_row_id
         JOIN scans sc ON sc.id = sr.scan_id
@@ -524,6 +548,7 @@ def _load_market_orders(
             filled_at=row["filled_at"],
             outcome=row["outcome"],
             p_model=None if row["p_model"] is None else float(row["p_model"]),
+            fill_basis=row["fill_basis"],
         )
         for row in rows
     ]
@@ -552,6 +577,16 @@ def _classify_edge(edge: Decimal) -> str:
     return "<10%"
 
 
+def _is_collapsed_ask_fill(fill_basis: str | None) -> bool:
+    """Return True when a filled order's recorded best_ask was < 0.03."""
+    if not fill_basis:
+        return False
+    match = _FILL_BASIS_ASK_RE.search(fill_basis)
+    if match is None:
+        return False
+    return Decimal(match.group(1)) < _COLLAPSED_ASK_THRESHOLD
+
+
 def _paper_and_edge_metrics(
     orders: Sequence[_SettledOrder],
 ) -> tuple[PaperPerformance, tuple[EdgeBucket, ...]]:
@@ -563,6 +598,11 @@ def _paper_and_edge_metrics(
     losses = 0
     total_cost = _ZERO
     net_pnl = _ZERO
+    collapsed_ask_fills = 0
+    clean_wins = 0
+    clean_losses = 0
+    clean_total_cost = _ZERO
+    clean_net_pnl = _ZERO
     fill_minutes: list[float] = []
     bucket_rows: dict[str, list[tuple[Decimal, Decimal, bool]]] = {
         label: [] for label in _BUCKET_ORDER
@@ -571,13 +611,25 @@ def _paper_and_edge_metrics(
     for order in filled:
         cost = order.limit_price * order.shares
         total_cost += cost
+        is_collapsed = _is_collapsed_ask_fill(order.fill_basis)
+        if is_collapsed:
+            collapsed_ask_fills += 1
+        else:
+            clean_total_cost += cost
         if order.outcome == "yes":
             wins += 1
-            net_pnl += order.shares - cost
+            pnl = order.shares - cost
+            net_pnl += pnl
+            if not is_collapsed:
+                clean_wins += 1
+                clean_net_pnl += pnl
             won = True
         else:
             losses += 1
             net_pnl -= cost
+            if not is_collapsed:
+                clean_losses += 1
+                clean_net_pnl -= cost
             won = False
 
         created = _parse_utc(order.created_at)
@@ -596,6 +648,12 @@ def _paper_and_edge_metrics(
     roi_pct = (
         (net_pnl / total_cost) * _HUNDRED if total_cost != _ZERO else _ZERO
     )
+    clean_filled_count = filled_count - collapsed_ask_fills
+    clean_roi_pct = (
+        (clean_net_pnl / clean_total_cost) * _HUNDRED
+        if clean_total_cost != _ZERO
+        else _ZERO
+    )
     mean_fill = math.fsum(fill_minutes) / len(fill_minutes) if fill_minutes else None
 
     performance = PaperPerformance(
@@ -609,6 +667,13 @@ def _paper_and_edge_metrics(
         realized_net_pnl=net_pnl,
         roi_pct=roi_pct,
         mean_time_to_fill_minutes=mean_fill,
+        collapsed_ask_fills=collapsed_ask_fills,
+        clean_filled_orders=clean_filled_count,
+        clean_wins=clean_wins,
+        clean_losses=clean_losses,
+        clean_total_filled_cost=clean_total_cost,
+        clean_realized_net_pnl=clean_net_pnl,
+        clean_roi_pct=clean_roi_pct,
     )
 
     labels: list[str] = []
@@ -684,8 +749,15 @@ def _compute_diagnostics(
     mismatches = 0
     sigmas: list[float] = []
     squared_errors: list[float] = []
+    unit_counts: dict[str, int] = {"F": 0, "C": 0}
+    unit_sigmas: dict[str, list[float]] = {"F": [], "C": []}
+    unit_errors: dict[str, list[float]] = {"F": [], "C": []}
+    unit_sq_errors: dict[str, list[float]] = {"F": [], "C": []}
 
     for market in settled_markets:
+        unit = str(market["unit"]).upper()
+        if unit in unit_counts:
+            unit_counts[unit] += 1
         bracket_rows = conn.execute(
             """
             SELECT b.id, b.label, b.low, b.high, b.kind,
@@ -726,9 +798,14 @@ def _compute_diagnostics(
         ).fetchone()
         if forecast is None:
             continue
-        sigmas.append(float(forecast["sigma_final"]))
+        sigma_val = float(forecast["sigma_final"])
         error = observed - float(forecast["mu"])
+        sigmas.append(sigma_val)
         squared_errors.append(error * error)
+        if unit in unit_sigmas:
+            unit_sigmas[unit].append(sigma_val)
+            unit_errors[unit].append(error)
+            unit_sq_errors[unit].append(error * error)
 
     if sigmas:
         mean_sigma = math.fsum(sigmas) / len(sigmas)
@@ -737,12 +814,35 @@ def _compute_diagnostics(
         mean_sigma = None
         rmse = None
 
+    by_unit: list[UnitDiagnostics] = []
+    for unit in ("F", "C"):
+        u_sigmas = unit_sigmas[unit]
+        u_errors = unit_errors[unit]
+        u_sq = unit_sq_errors[unit]
+        by_unit.append(
+            UnitDiagnostics(
+                unit=unit,
+                settled_city_days=unit_counts[unit],
+                sigma_days=len(u_sigmas),
+                mean_sigma_final=(
+                    math.fsum(u_sigmas) / len(u_sigmas) if u_sigmas else None
+                ),
+                mean_bias=(
+                    math.fsum(u_errors) / len(u_errors) if u_errors else None
+                ),
+                realized_rmse=(
+                    math.sqrt(math.fsum(u_sq) / len(u_sq)) if u_sq else None
+                ),
+            )
+        )
+
     return Diagnostics(
         settled_city_days=len(settled_markets),
         resolution_mismatches=mismatches,
         sigma_days=len(sigmas),
         mean_sigma_final=mean_sigma,
         realized_rmse=rmse,
+        by_unit=tuple(by_unit),
     )
 
 
@@ -914,6 +1014,15 @@ def format_report(report: CalibrationReport) -> str:
             f"  Realized net P&L: {_fmt_usd(paper.realized_net_pnl)}",
             f"  ROI: {paper.roi_pct:.2f}%",
             (
+                "  Excl. collapsed-ask fills (<0.03): "
+                f"{paper.clean_filled_orders} filled "
+                f"(excluded: {paper.collapsed_ask_fills}), "
+                f"wins: {paper.clean_wins}, losses: {paper.clean_losses}, "
+                f"cost: {_fmt_usd(paper.clean_total_filled_cost)}, "
+                f"net P&L: {_fmt_usd(paper.clean_realized_net_pnl)}, "
+                f"ROI: {paper.clean_roi_pct:.2f}%"
+            ),
+            (
                 "  Mean time-to-fill: "
                 f"{_fmt_float(paper.mean_time_to_fill_minutes, 2)} minutes"
             ),
@@ -944,15 +1053,29 @@ def format_report(report: CalibrationReport) -> str:
             "Diagnostics:",
             f"  Settled city-days: {diag.settled_city_days}",
             f"  Resolution mismatches: {diag.resolution_mismatches}",
-            (
-                "  Mean predicted sigma_final: "
-                f"{_fmt_float(diag.mean_sigma_final)} "
-                f"(days={diag.sigma_days})"
-            ),
-            (
-                "  Realized RMSE(observed_high - mu): "
-                f"{_fmt_float(diag.realized_rmse)}"
-            ),
         ]
     )
+    if diag.by_unit:
+        for unit_diag in diag.by_unit:
+            lines.append(
+                f"  [{unit_diag.unit}] days={unit_diag.settled_city_days} "
+                f"(sigma_days={unit_diag.sigma_days})  "
+                f"mean_sigma_final: {_fmt_float(unit_diag.mean_sigma_final)}  "
+                f"mean_bias (obs-mu): {_fmt_signed(unit_diag.mean_bias)}  "
+                f"RMSE: {_fmt_float(unit_diag.realized_rmse)}"
+            )
+    else:
+        lines.extend(
+            [
+                (
+                    "  Mean predicted sigma_final: "
+                    f"{_fmt_float(diag.mean_sigma_final)} "
+                    f"(days={diag.sigma_days})"
+                ),
+                (
+                    "  Realized RMSE(observed_high - mu): "
+                    f"{_fmt_float(diag.realized_rmse)}"
+                ),
+            ]
+        )
     return "\n".join(lines)

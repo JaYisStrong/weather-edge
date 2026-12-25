@@ -395,6 +395,13 @@ def test_scan_same_day_katl_fahrenheit_truncates_and_renormalizes(conn, caplog):
     assert payload["running_max"] == 72
     assert payload["unit"] == "F"
     assert payload["brackets_zeroed"] == 2
+    from wedge.db import list_forecast_runs
+
+    market = get_market_by_event_id(conn, event["id"])
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    runs = list_forecast_runs(conn, scan.id)
+    assert len(runs) == 1
+    assert runs[0].running_max == 72.0
 
 
 def test_scan_same_day_eglc_celsius_excludes_speci_and_renormalizes(conn, caplog):
@@ -445,6 +452,13 @@ def test_scan_same_day_eglc_celsius_excludes_speci_and_renormalizes(conn, caplog
     assert payload["running_max"] == 9
     assert payload["unit"] == "C"
     assert payload["brackets_zeroed"] == 6
+    from wedge.db import list_forecast_runs
+
+    market = get_market_by_event_id(conn, event["id"])
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    runs = list_forecast_runs(conn, scan.id)
+    assert len(runs) == 1
+    assert runs[0].running_max == 9.0
 
 
 def test_scan_fetches_metar_once_per_station_per_scan(conn):
@@ -510,6 +524,13 @@ def test_scan_day_ahead_tomorrow_skips_metar_without_truncation(conn, caplog):
         "running_max_truncation_applied" in record.getMessage()
         for record in caplog.records
     )
+    from wedge.db import list_forecast_runs
+
+    market = get_market_by_event_id(conn, event["id"])
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    runs = list_forecast_runs(conn, scan.id)
+    assert len(runs) == 1
+    assert runs[0].running_max is None
 
 
 @pytest.mark.parametrize(
@@ -556,6 +577,13 @@ def test_scan_metar_error_or_zero_same_day_observations_falls_back(
         "running_max_truncation_applied" in record.getMessage()
         for record in caplog.records
     )
+    from wedge.db import list_forecast_runs
+
+    market = get_market_by_event_id(conn, event["id"])
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    runs = list_forecast_runs(conn, scan.id)
+    assert len(runs) == 1
+    assert runs[0].running_max is None
 
     fallback = [
         record.getMessage()
