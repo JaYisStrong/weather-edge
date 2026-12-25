@@ -310,7 +310,7 @@ def test_truncate_falls_back_when_running_max_exceeds_all_finite_bounds():
 # --------------------------------------------------------------------------
 
 
-def test_running_high_includes_speci_while_settlement_observed_high_excludes_it(conn):
+def test_running_high_excludes_speci_like_settlement_observed_high(conn):
     insert_observation(
         conn,
         icao="EGLC",
@@ -329,7 +329,7 @@ def test_running_high_includes_speci_while_settlement_observed_high_excludes_it(
     )
     assert observed_high(conn, "EGLC", "2026-12-21") == 9
     assert observed_high(conn, "EGLC", "2026-12-21", include_speci=True) == 10
-    assert running_observed_high(conn, "EGLC", "2026-12-21") == 10
+    assert running_observed_high(conn, "EGLC", "2026-12-21") == 9
 
     parsed = parse_metar_lines(
         [
@@ -339,7 +339,13 @@ def test_running_high_includes_speci_while_settlement_observed_high_excludes_it(
         reference_time=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
         include_speci=True,
     )
-    assert running_high_from_observations(parsed, "EGLC", "2026-12-21") == 10
+    assert running_high_from_observations(parsed, "EGLC", "2026-12-21") == 9
+    assert (
+        running_high_from_observations(
+            [obs for obs in parsed if obs.is_speci], "EGLC", "2026-12-21"
+        )
+        is None
+    )
 
 
 # --------------------------------------------------------------------------
@@ -391,7 +397,7 @@ def test_scan_same_day_katl_fahrenheit_truncates_and_renormalizes(conn, caplog):
     assert payload["brackets_zeroed"] == 2
 
 
-def test_scan_same_day_eglc_celsius_includes_speci_and_renormalizes(conn, caplog):
+def test_scan_same_day_eglc_celsius_excludes_speci_and_renormalizes(conn, caplog):
     station = STATIONS["EGLC"]
     event = copy.deepcopy(LONDON_EVENT)
     state = make_state(
@@ -417,12 +423,12 @@ def test_scan_same_day_eglc_celsius_includes_speci_and_renormalizes(conn, caplog
     assert len(models) == 11
     for label, value in models.items():
         bracket = parse_bracket_label(label)
-        if bracket.high is not None and bracket.high < 10:
+        if bracket.high is not None and bracket.high < 9:
             assert value == 0.0
         else:
             assert value > 0.0
-    # Routine reports alone peak at 9°C; the 10°C SPECI must count for scanning.
-    assert models["9°C"] == 0.0
+    # Routine reports alone peak at 9°C; the 10°C SPECI must be ignored.
+    assert models["9°C"] > 0.0
     assert models["10°C"] > 0.0
     assert sum(models.values()) == pytest.approx(1.0)
 
@@ -436,9 +442,9 @@ def test_scan_same_day_eglc_celsius_includes_speci_and_renormalizes(conn, caplog
     payload = json.loads(applied[0].split(" ", 1)[1])
     assert payload["station"] == "EGLC"
     assert payload["target_date_local"] == "2026-12-21"
-    assert payload["running_max"] == 10
+    assert payload["running_max"] == 9
     assert payload["unit"] == "C"
-    assert payload["brackets_zeroed"] == 7
+    assert payload["brackets_zeroed"] == 6
 
 
 def test_scan_fetches_metar_once_per_station_per_scan(conn):

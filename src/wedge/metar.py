@@ -7,9 +7,10 @@ Observed raw METAR shape (from the live ``aviationweather.gov/api/data/metar``
   ``METAR KLGA 221051Z 30012KT 10SM SCT250 04/M06 A3022 RMK AO2 SLP233 T00441056``.
 * Routine reports start with ``METAR`` (a corrected routine report may contain
   ``COR`` after the observation time, as in the KLGA fixture). Unplanned
-  specials start with ``SPECI`` and are excluded from final settlement highs,
-  but are included in the intraday running high used to truncate same-day
-  forecast probabilities.
+  specials start with ``SPECI`` and are excluded from both final settlement
+  highs and the intraday running high used to truncate same-day forecast
+  probabilities, matching Polymarket's routine-METAR-only resolution rules.
+  They are persisted with ``is_speci=True`` for audit.
 * North American stations include an 8-digit tenths-of-°C ``T`` group in the
   remarks (``T00441056`` -> +4.4°C, dew point -5.6°C; ``T10340089`` -> -3.4°C).
   International stations commonly only report whole-degree body temperatures
@@ -344,9 +345,8 @@ def fetch_observations(
 
     HTTP 204 (no observations) returns an empty list. Retryable 429/5xx and
     transport failures use exponential backoff. SPECI reports are persisted
-    with ``is_speci=True`` for audit; they are excluded from the default
-    settlement ``observed_high`` but included by ``running_observed_high`` and
-    ``running_high_from_observations`` for intraday probability truncation.
+    with ``is_speci=True`` for audit only; they are excluded from settlement
+    ``observed_high`` and from intraday running-high truncation.
     """
     icao_upper = icao.upper()
     now_dt = _coerce_utc_datetime(now)
@@ -526,10 +526,10 @@ def observed_high(
     """Compute the daily high in station-native whole degrees.
 
     Observations are filtered to the station's local midnight-to-midnight day
-    (using its IANA timezone). By default ``SPECI`` observations are excluded
-    for settlement truth; pass ``include_speci=True`` to include them in an
-    intraday running maximum. Returns ``None`` when the local day contains no
-    qualifying observations.
+    (using its IANA timezone). By default ``SPECI`` observations are excluded,
+    matching settlement and running-high rules; pass ``include_speci=True``
+    only to explicitly inspect special reports. Returns ``None`` when the
+    local day contains no qualifying observations.
     """
     station_obj = get_station(station) if isinstance(station, str) else station
     start_utc, end_utc = local_day_bounds_utc(station_obj, target_date_local)
@@ -559,8 +559,8 @@ def running_observed_high(
     station: Station | str,
     target_date_local: str | date,
 ) -> int | None:
-    """Compute the intraday running high including routine and SPECI reports."""
-    return observed_high(conn, station, target_date_local, include_speci=True)
+    """Compute the intraday running high from routine METAR reports only."""
+    return observed_high(conn, station, target_date_local)
 
 
 def running_high_from_observations(
@@ -568,15 +568,18 @@ def running_high_from_observations(
     station: Station | str,
     target_date_local: str | date,
 ) -> int | None:
-    """Compute the running high from fetched observations for one local day.
+    """Compute the running high from fetched routine METAR observations.
 
-    Both routine METAR and ``SPECI`` observations count. Returns ``None`` when
-    no fetched observation falls on the station-local target calendar date.
+    ``SPECI`` special reports are excluded, matching Polymarket's official
+    routine-METAR-only resolution rules. Returns ``None`` when no fetched
+    routine observation falls on the station-local target calendar date.
     """
     station_obj = get_station(station) if isinstance(station, str) else station
     start_utc, end_utc = local_day_bounds_utc(station_obj, target_date_local)
     reported_values: list[int] = []
     for obs in observations:
+        if obs.is_speci:
+            continue
         if obs.icao.upper() != station_obj.icao:
             continue
         raw_time = obs.obs_time

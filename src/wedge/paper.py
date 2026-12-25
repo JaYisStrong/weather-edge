@@ -9,8 +9,9 @@ High-level flow per scan bucket
    ``(icao, target_date_local)`` through a shared :class:`ForecastClient`,
    run the probability model, and persist one ``forecast_runs`` row. For
    same-day markets only, fetch recent METAR observations at most once per
-   station per scan, compute the station-native running observed high
-   (including ``SPECI``), and truncate impossible brackets before logging.
+   station per scan, compute the station-native running observed high from
+   routine ``METAR`` reports only (excluding ``SPECI``), and truncate
+   impossible brackets before logging.
 3. For every bracket in the market:
    * fetch the live CLOB book,
    * update existing ``open`` paper orders (conservative fill first, then
@@ -87,6 +88,7 @@ from wedge.stations import STATIONS, Station
 logger = logging.getLogger("wedge.paper")
 
 DEFAULT_SCAN_INTERVAL_MINUTES = 30
+COLLAPSED_ASK_THRESHOLD = Decimal("0.03")
 _ZERO = Decimal("0")
 
 
@@ -378,6 +380,7 @@ def _update_open_orders_for_bracket(
     conn: sqlite3.Connection,
     bracket_id: int,
     *,
+    market_id: int,
     book: OrderBook | None,
     scanned_at: str,
     expired: bool,
@@ -385,19 +388,42 @@ def _update_open_orders_for_bracket(
 ) -> tuple[int, int]:
     """Apply conservative fill then expiration rules to open orders.
 
+    Resting maker orders fill passively at their ``limit_price`` when a valid
+    ask crosses them. A collapsed ask (``best_ask < 0.03``) never fills and is
+    logged as ``fill_skipped_collapsed_ask``.
+
     Returns ``(filled_count, expired_count)``.
     """
     open_orders = _open_orders_for_bracket(conn, bracket_id)
     filled = 0
     expired_count = 0
     remaining: list[PaperOrder] = []
+    collapsed_ask = (
+        book is not None
+        and book.best_ask is not None
+        and book.best_ask < COLLAPSED_ASK_THRESHOLD
+    )
     for order in open_orders:
         if (
             book is not None
             and book.best_ask is not None
             and book.best_ask <= order.limit_price
         ):
+            if collapsed_ask:
+                _log_struct(
+                    log,
+                    logging.WARNING,
+                    "fill_skipped_collapsed_ask",
+                    order_id=order.id,
+                    market_id=market_id,
+                    bracket_id=bracket_id,
+                    best_ask=str(book.best_ask),
+                    limit_price=str(order.limit_price),
+                )
+                remaining.append(order)
+                continue
             basis = f"best_ask={book.best_ask}<=limit={order.limit_price}"
+            execution_price = order.limit_price
             update_paper_order_fill(
                 conn,
                 order.id,
@@ -414,6 +440,7 @@ def _update_open_orders_for_bracket(
                 bracket_id=bracket_id,
                 best_ask=str(book.best_ask),
                 limit_price=str(order.limit_price),
+                execution_price=str(execution_price),
                 fill_basis=basis,
             )
         else:
@@ -763,6 +790,7 @@ def run_scan(
                 filled, expired_count = _update_open_orders_for_bracket(
                     conn,
                     bracket.id,
+                    market_id=market.id,
                     book=book,
                     scanned_at=scanned_at,
                     expired=expired,
@@ -808,8 +836,25 @@ def run_scan(
                         max_city_day_exposure=max_city_day_exposure,
                         max_daily_exposure=max_daily_exposure,
                     )
-                    qualifies = decision.qualifies
-                    reason_rejected = decision.reason_rejected
+                    if best_ask is not None and best_ask < COLLAPSED_ASK_THRESHOLD:
+                        qualifies = False
+                        reason_rejected = "collapsed_ask"
+                        _log_struct(
+                            log,
+                            logging.WARNING,
+                            "order_skipped_collapsed_ask",
+                            market_id=market.id,
+                            bracket_id=bracket.id,
+                            best_ask=str(best_ask),
+                            limit_price=(
+                                None
+                                if decision.maker_bid is None
+                                else str(decision.maker_bid)
+                            ),
+                        )
+                    else:
+                        qualifies = decision.qualifies
+                        reason_rejected = decision.reason_rejected
 
                 scan_row_id = insert_scan_row(
                     conn,

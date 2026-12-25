@@ -236,6 +236,18 @@ def scan_rows_by_label(conn, scan_id: int) -> dict:
     return {labels[row.bracket_id]: row for row in list_scan_rows(conn, scan_id)}
 
 
+def structured_paper_events(caplog, event: str) -> list[dict]:
+    payloads: list[dict] = []
+    prefix = f"{event} "
+    for record in caplog.records:
+        if record.name != "wedge.paper":
+            continue
+        message = record.getMessage()
+        if message.startswith(prefix):
+            payloads.append(json.loads(message[len(prefix) :]))
+    return payloads
+
+
 def _market_id_for_scan(conn, scan_id: int) -> int:
     row = conn.execute("SELECT market_id FROM scans WHERE id = ?", (scan_id,)).fetchone()
     return int(row[0])
@@ -481,6 +493,94 @@ def test_open_order_on_scan1_fills_on_scan2_when_best_ask_crosses_limit(conn):
     assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 22
+
+
+@pytest.mark.parametrize("ask", ["0.001", "0.02"])
+def test_collapsed_ask_never_places_new_order(conn, caplog, ask):
+    state = make_state(
+        books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN, bid="0.20", ask=ask)}
+    )
+
+    with caplog.at_level(logging.WARNING, logger="wedge.paper"):
+        summary = run_scan_mocked(conn, state, T_SCAN_1)
+
+    assert summary.new_orders_placed == 0
+    assert summary.brackets_qualified == 0
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 0
+
+    market = get_market_by_event_id(conn, "1585808")
+    target_bracket = get_bracket_by_token(conn, TARGET_TOKEN)
+    scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+    target_row = scan_rows_by_label(conn, scan.id)[TARGET_LABEL]
+    assert target_row.qualifies is False
+    assert target_row.reason_rejected == "collapsed_ask"
+
+    skipped = structured_paper_events(caplog, "order_skipped_collapsed_ask")
+    assert len(skipped) == 1
+    payload = skipped[0]
+    assert payload["market_id"] == market.id
+    assert payload["bracket_id"] == target_bracket.id
+    assert payload["best_ask"] == ask
+    assert "limit_price" in payload
+
+
+@pytest.mark.parametrize("ask", ["0.001", "0.02"])
+def test_collapsed_ask_never_fills_existing_resting_order(conn, caplog, ask):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    first = run_scan_mocked(conn, state, T_SCAN_1)
+    assert first.new_orders_placed == 1
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+    assert get_paper_order(conn, order_id).status == "open"
+
+    state["books"][TARGET_TOKEN] = qualifying_book(
+        TARGET_TOKEN, bid="0.20", ask=ask
+    )
+    with caplog.at_level(logging.WARNING, logger="wedge.paper"):
+        second = run_scan_mocked(conn, state, T_SCAN_2)
+
+    assert second.fills_updated == 0
+    assert second.orders_filled == 0
+    assert second.orders_expired == 0
+    assert second.new_orders_placed == 0
+    order = get_paper_order(conn, order_id)
+    assert order.status == "open"
+    assert order.filled_at is None
+    assert order.fill_basis is None
+    assert conn.execute("SELECT COUNT(*) FROM paper_orders").fetchone()[0] == 1
+
+    market = get_market_by_event_id(conn, "1585808")
+    target_bracket = get_bracket_by_token(conn, TARGET_TOKEN)
+    skipped = structured_paper_events(caplog, "fill_skipped_collapsed_ask")
+    assert len(skipped) == 1
+    payload = skipped[0]
+    assert payload["order_id"] == order_id
+    assert payload["market_id"] == market.id
+    assert payload["bracket_id"] == target_bracket.id
+    assert payload["best_ask"] == ask
+    assert payload["limit_price"] == "0.21"
+
+
+def test_valid_ask_fills_passively_at_limit_price(conn, caplog):
+    state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    run_scan_mocked(conn, state, T_SCAN_1)
+    order_id = conn.execute("SELECT id FROM paper_orders").fetchone()[0]
+
+    state["books"][TARGET_TOKEN] = qualifying_book(
+        TARGET_TOKEN, bid="0.19", ask="0.20"
+    )
+    with caplog.at_level(logging.INFO, logger="wedge.paper"):
+        second = run_scan_mocked(conn, state, T_SCAN_2)
+
+    assert second.orders_filled == 1
+    filled = get_paper_order(conn, order_id)
+    assert filled.status == "filled"
+    assert filled.limit_price == Decimal("0.21")
+    assert filled.fill_basis == "best_ask=0.20<=limit=0.21"
+
+    events = structured_paper_events(caplog, "paper_order_filled")
+    assert len(events) == 1
+    assert events[0]["best_ask"] == "0.20"
+    assert events[0]["execution_price"] == "0.21"
 
 
 # --------------------------------------------------------------------------
