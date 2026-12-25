@@ -499,9 +499,12 @@ def test_populated_dashboard_orders_filters_and_settlements(populated_db):
         open_order = open_orders[0]
         assert open_order.city == "New York"
         assert open_order.label == "49°F to 50°F"
+        assert open_order.unit == "F"
         assert open_order.cost_usd == Decimal("2.00")
         assert open_order.edge == Decimal("0.30")
         assert open_order.outcome is None
+        assert open_order.winning_bracket is None
+        assert open_order.observed_high is None
         assert open_order.realized_pnl_usd is None
         assert query_paper_orders(conn, []) == ()
     finally:
@@ -513,27 +516,53 @@ def test_populated_dashboard_orders_filters_and_settlements(populated_db):
     assert filled.fill_basis == "best_ask<=limit"
     assert filled.cost_usd == Decimal("3.00")
     assert filled.outcome == "yes"
+    assert filled.winning_bracket == "49°F to 50°F"
+    assert filled.observed_high == pytest.approx(50.0)
     assert filled.realized_pnl_usd == Decimal("7.00")
 
     unfilled = filter_orders(data.orders, ["unfilled"])[0]
+    assert unfilled.label == "51°F or above"
     assert unfilled.outcome == "no"
+    assert unfilled.winning_bracket == "49°F to 50°F"
+    assert unfilled.observed_high == pytest.approx(50.0)
     assert unfilled.realized_pnl_usd is None
 
     table = prepare_orders_table(data.orders)
+    assert len(table) == 3
     assert set(table[0]) == {
         "city",
         "target_date_local",
-        "label",
+        "Bet",
+        "status",
         "limit_price",
         "shares",
         "cost_usd",
+        "Result",
+        "Winning Bracket",
+        "Observed High",
         "p_model",
         "edge",
-        "status",
         "fill_basis",
-        "outcome",
         "realized_pnl_usd",
     }
+    rows = {(row["city"], row["status"]): row for row in table}
+    active = rows[("New York", "open")]
+    assert active["Bet"] == "YES on 49°F to 50°F"
+    assert active["Result"] == "PENDING"
+    assert active["Winning Bracket"] == "Pending"
+    assert active["Observed High"] == "Pending"
+
+    winner = rows[("Chicago", "filled")]
+    assert winner["Bet"] == "YES on 49°F to 50°F"
+    assert winner["Result"] == "WON"
+    assert winner["Winning Bracket"] == "49°F to 50°F"
+    assert winner["Observed High"] == "50.0°F"
+
+    loser = rows[("Chicago", "unfilled")]
+    assert loser["Bet"] == "YES on 51°F or above"
+    assert loser["Result"] == "LOST"
+    assert loser["Winning Bracket"] == "49°F to 50°F"
+    assert loser["Observed High"] == "50.0°F"
 
 
 def test_populated_dashboard_calibration_and_chart_prep(populated_db):

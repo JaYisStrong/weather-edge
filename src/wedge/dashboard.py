@@ -205,6 +205,9 @@ class PaperOrderRow:
     filled_at: str | None
     outcome: str | None
     realized_pnl_usd: Decimal | None
+    unit: str = "F"
+    winning_bracket: str | None = None
+    observed_high: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -837,14 +840,34 @@ def query_paper_orders(
         f"""
         SELECT po.id AS order_id, po.limit_price, po.shares, po.status,
                po.created_at, po.filled_at, po.fill_basis,
-               m.city, m.icao, m.target_date_local,
-               b.label, sr.p_model, s.outcome
+               m.city, m.icao, m.target_date_local, m.unit,
+               b.label, sr.p_model, s.outcome,
+               wb.label AS winning_bracket,
+               COALESCE(
+                   ws.observed_high,
+                   (
+                       SELECT MAX(s3.observed_high)
+                       FROM brackets b3
+                       JOIN settlements s3 ON s3.bracket_id = b3.id
+                       WHERE b3.market_id = m.id
+                         AND s3.observed_high IS NOT NULL
+                   )
+               ) AS observed_high
         FROM paper_orders po
         JOIN scan_rows sr ON sr.id = po.scan_row_id
         JOIN scans sc ON sc.id = sr.scan_id
         JOIN markets m ON m.id = sc.market_id
         JOIN brackets b ON b.id = sr.bracket_id
         LEFT JOIN settlements s ON s.bracket_id = b.id
+        LEFT JOIN brackets wb ON wb.id = (
+            SELECT b2.id
+            FROM brackets b2
+            JOIN settlements s2 ON s2.bracket_id = b2.id
+            WHERE b2.market_id = m.id AND s2.outcome = 'yes'
+            ORDER BY b2.id
+            LIMIT 1
+        )
+        LEFT JOIN settlements ws ON ws.bracket_id = wb.id
         {where}
         ORDER BY po.created_at DESC, po.id DESC
         """,
@@ -864,6 +887,9 @@ def query_paper_orders(
             else None
         )
         outcome = row["outcome"]
+        observed_high = (
+            None if row["observed_high"] is None else float(row["observed_high"])
+        )
         realized: Decimal | None = None
         if row["status"] == "filled" and outcome is not None:
             realized = shares - cost if outcome == "yes" else -cost
@@ -885,6 +911,9 @@ def query_paper_orders(
                 filled_at=row["filled_at"],
                 outcome=outcome,
                 realized_pnl_usd=realized,
+                unit=row["unit"],
+                winning_bracket=row["winning_bracket"],
+                observed_high=observed_high,
             )
         )
     return tuple(result)
@@ -899,6 +928,20 @@ def filter_orders(
     return tuple(order for order in orders if order.status in allowed)
 
 
+def _order_result(outcome: str | None) -> str:
+    if outcome == "yes":
+        return "WON"
+    if outcome == "no":
+        return "LOST"
+    return "PENDING"
+
+
+def _format_observed_high(observed_high: float | None, unit: str) -> str:
+    if observed_high is None:
+        return "Pending"
+    return f"{observed_high:.1f}°{unit}"
+
+
 def prepare_orders_table(orders: Sequence[PaperOrderRow]) -> list[dict[str, Any]]:
     """Render-ready paper orders and settlements table rows."""
     table: list[dict[str, Any]] = []
@@ -907,15 +950,19 @@ def prepare_orders_table(orders: Sequence[PaperOrderRow]) -> list[dict[str, Any]
             {
                 "city": order.city,
                 "target_date_local": order.target_date_local,
-                "label": order.label,
+                "Bet": f"YES on {order.label}",
+                "status": order.status,
                 "limit_price": float(order.limit_price),
                 "shares": float(order.shares),
                 "cost_usd": float(order.cost_usd),
+                "Result": _order_result(order.outcome),
+                "Winning Bracket": order.winning_bracket or "Pending",
+                "Observed High": _format_observed_high(
+                    order.observed_high, order.unit
+                ),
                 "p_model": order.p_model,
                 "edge": None if order.edge is None else float(order.edge),
-                "status": order.status,
                 "fill_basis": order.fill_basis,
-                "outcome": order.outcome,
                 "realized_pnl_usd": (
                     None
                     if order.realized_pnl_usd is None
