@@ -130,6 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_brackets_market_id   ON brackets(market_id);
 CREATE INDEX IF NOT EXISTS idx_scans_market_id      ON scans(market_id);
 CREATE INDEX IF NOT EXISTS idx_forecast_runs_scan   ON forecast_runs(scan_id);
 CREATE INDEX IF NOT EXISTS idx_scan_rows_scan       ON scan_rows(scan_id);
+CREATE INDEX IF NOT EXISTS idx_scan_rows_bracket_id ON scan_rows(bracket_id, id);
 CREATE INDEX IF NOT EXISTS idx_paper_orders_row     ON paper_orders(scan_row_id);
 CREATE INDEX IF NOT EXISTS idx_observations_icao    ON observations(icao, obs_time);
 """
@@ -285,6 +286,11 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.commit()
     elif version == SCHEMA_VERSION:
         _ensure_optional_columns(conn)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scan_rows_bracket_id "
+            "ON scan_rows(bracket_id, id)"
+        )
+        conn.commit()
         return
     elif version > SCHEMA_VERSION:
         raise RuntimeError(

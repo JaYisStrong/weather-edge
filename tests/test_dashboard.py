@@ -658,6 +658,66 @@ def test_parse_scan_log_status_tracks_latest_scan_event(tmp_path):
     assert missing.timestamp is None
 
 
+def test_parse_scan_log_status_only_reads_log_tail(tmp_path, monkeypatch):
+    log_path = tmp_path / "wedge.log"
+    noise = (
+        "2026-12-22T16:20:00Z INFO wedge.paper scan_bracket_rejected "
+        '{"reason": "noise", "detail": "' + ("x" * 1024) + '"}\n'
+    )
+    old_event = (
+        "2026-12-22T16:00:00Z ERROR wedge.cli scan_market_failed "
+        '{"error": "old failure outside the tail"}\n'
+    )
+    latest_event = (
+        "2026-12-22T16:30:00Z INFO wedge.cli scan_complete "
+        '{"markets_scanned": 2, "markets_seen": 2, '
+        '"scan_bucket": "2026-12-22T16:30:00Z"}\n'
+    )
+    log_path.write_text(
+        old_event + (noise * 200) + latest_event,
+        encoding="utf-8",
+    )
+    assert log_path.stat().st_size > dashboard._LOG_TAIL_BYTES * 3
+
+    original_open = Path.open
+    chars_read = 0
+
+    class TrackingFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, *args, **kwargs):
+            nonlocal chars_read
+            data = self._handle.read(*args, **kwargs)
+            chars_read += len(data)
+            return data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            self._handle.close()
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    def tracking_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path.resolve() == log_path.resolve():
+            return TrackingFile(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+    status = parse_scan_log_status(log_path)
+
+    assert status.timestamp == "2026-12-22T16:30:00Z"
+    assert status.event == "scan_complete"
+    assert status.status == "ok"
+    assert chars_read <= dashboard._LOG_TAIL_BYTES + 1
+    assert chars_read < log_path.stat().st_size
+
+
 # --------------------------------------------------------------------------
 # Auto-refresh controls and lazy optional imports
 # --------------------------------------------------------------------------

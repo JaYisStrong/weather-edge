@@ -5,15 +5,16 @@ High-level flow per scan bucket
 1. Fetch active weather events from Gamma and ingest markets/brackets
    idempotently. Events that fail resolution verification are logged and
    skipped before any forecast or order-book work.
-2. For each eligible market, fetch the ensemble once per
-   ``(icao, target_date_local)`` through a shared :class:`ForecastClient`,
-   run the probability model, and persist one ``forecast_runs`` row. For
-   same-day markets only, fetch recent METAR observations at most once per
-   station per scan, compute the station-native running observed high from
-   routine ``METAR`` reports only (excluding ``SPECI``), and truncate
-   impossible brackets before logging.
-3. For every bracket in the market:
-   * fetch the live CLOB book,
+2. Fetch each active station's 3-day ensemble payload at most once per scan
+   and parse each market's ``target_date_local`` from that cached payload,
+   run the probability model, and persist one ``forecast_runs`` row per
+   market. For same-day markets only, fetch recent METAR observations at most
+   once per station per scan, compute the station-native running observed
+   high from routine ``METAR`` reports only (excluding ``SPECI``), and
+   truncate impossible brackets before logging.
+3. Prefetch the live CLOB books for all target brackets concurrently, then
+   process markets and brackets sequentially on the main thread:
+   * use the prefetched CLOB book,
    * update existing ``open`` paper orders (conservative fill first, then
      expiration to ``unfilled`` if the station-local target date has passed or
      the market is closed),
@@ -30,6 +31,7 @@ Paper trading only: no wallet keys, no signed CLOB requests, no live orders.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import sqlite3
@@ -121,6 +123,21 @@ class ScanSummary:
     orders_expired: int = 0
     new_orders_placed: int = 0
     unsupported_events_skipped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingMarket:
+    market: Market
+    station: Station
+    brackets: tuple[Bracket, ...]
+    logged_bracket_ids: frozenset[int]
+    scan_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMarket:
+    pending: _PendingMarket
+    model_probabilities: tuple[Any, ...]
 
 
 # --------------------------------------------------------------------------
@@ -528,6 +545,7 @@ def run_scan(
         created_clob_client = True
 
     try:
+        pending_markets: list[_PendingMarket] = []
         for raw_event in raw_events:
             markets_seen += 1
             if not isinstance(raw_event, dict):
@@ -685,10 +703,52 @@ def run_scan(
             )
             markets_scanned += 1
 
-            # One Open-Meteo call per (icao, target_date_local) per scan:
-            # ForecastClient caches results keyed by that pair.
+            pending_markets.append(
+                _PendingMarket(
+                    market=market,
+                    station=station,
+                    brackets=tuple(brackets),
+                    logged_bracket_ids=frozenset(logged_bracket_ids),
+                    scan_id=scan_id,
+                )
+            )
+
+        prepared_markets: list[_PreparedMarket] = []
+        loaded_forecast_stations: set[str] = set()
+        failed_forecast_stations: dict[str, ForecastFetchError] = {}
+        fetch_for_date_from_cache = getattr(
+            forecast_client, "fetch_for_date_from_cache", None
+        )
+        for pending in pending_markets:
+            market = pending.market
+            station = pending.station
+            # One Open-Meteo 3-day payload fetch per station ICAO per scan;
+            # additional target dates are parsed from the cached payload.
             try:
-                forecast = forecast_client.fetch(station, market.target_date_local)
+                if station.icao in failed_forecast_stations:
+                    raise failed_forecast_stations[station.icao]
+                if station.icao not in loaded_forecast_stations:
+                    try:
+                        forecast = forecast_client.fetch(
+                            station, market.target_date_local
+                        )
+                    except ForecastFetchError as exc:
+                        failed_forecast_stations[station.icao] = exc
+                        raise
+                    except (ForecastParseError, ValueError):
+                        # The payload was fetched; only this target date failed
+                        # to parse, so other dates may still use it.
+                        loaded_forecast_stations.add(station.icao)
+                        raise
+                    loaded_forecast_stations.add(station.icao)
+                elif callable(fetch_for_date_from_cache):
+                    forecast = fetch_for_date_from_cache(
+                        station, market.target_date_local
+                    )
+                else:
+                    forecast = forecast_client.fetch(
+                        station, market.target_date_local
+                    )
             except (ForecastFetchError, ForecastParseError, ValueError) as exc:
                 markets_failed += 1
                 _log_struct(
@@ -709,7 +769,7 @@ def run_scan(
                     kind=bracket.kind,
                     unit=market.unit,
                 )
-                for bracket in brackets
+                for bracket in pending.brackets
             ]
             try:
                 distribution = probability_model.predict(
@@ -779,10 +839,10 @@ def run_scan(
                             reason=truncation.fallback_reason,
                         )
 
-            if not list_forecast_runs(conn, scan_id):
+            if not list_forecast_runs(conn, pending.scan_id):
                 insert_forecast_run(
                     conn,
-                    scan_id=scan_id,
+                    scan_id=pending.scan_id,
                     market_id=market.id,
                     fetched_at=forecast.fetched_at,
                     model_run_time=forecast.model_run_time,
@@ -793,9 +853,56 @@ def run_scan(
                     n_gfs=distribution.n_gfs,
                     running_max=running_max_used,
                 )
+            prepared_markets.append(
+                _PreparedMarket(
+                    pending=pending,
+                    model_probabilities=tuple(model_probabilities),
+                )
+            )
 
-            for bracket, p_model in zip(brackets, model_probabilities):
-                if bracket.id in logged_bracket_ids:
+        token_ids: list[str] = []
+        seen_token_ids: set[str] = set()
+        for prepared in prepared_markets:
+            for bracket in prepared.pending.brackets:
+                if bracket.id in prepared.pending.logged_bracket_ids:
+                    continue
+                token_id = bracket.token_id_yes
+                if token_id not in seen_token_ids:
+                    seen_token_ids.add(token_id)
+                    token_ids.append(token_id)
+
+        prefetched_books: dict[str, OrderBook] = {}
+        prefetched_book_errors: dict[str, str] = {}
+        if token_ids:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                futures_by_token = {
+                    token_id: executor.submit(
+                        fetch_book,
+                        clob_client,
+                        token_id,
+                        timeout=timeout,
+                        max_retries=max_retries,
+                        backoff_base=backoff_base,
+                        sleep=sleep,
+                        log=log,
+                    )
+                    for token_id in token_ids
+                }
+                for token_id, future in futures_by_token.items():
+                    try:
+                        prefetched_books[token_id] = future.result()
+                    except (ClobFetchError, ClobParseError) as exc:
+                        prefetched_book_errors[token_id] = (
+                            f"{type(exc).__name__}: {exc}"
+                        )
+
+        for prepared in prepared_markets:
+            pending = prepared.pending
+            market = pending.market
+            for bracket, p_model in zip(
+                pending.brackets, prepared.model_probabilities
+            ):
+                if bracket.id in pending.logged_bracket_ids:
                     continue
                 bracket_closed = (
                     market.event_id in closed_event_ids
@@ -805,27 +912,42 @@ def run_scan(
 
                 book: OrderBook | None = None
                 book_error: str | None = None
-                try:
-                    book = fetch_book(
-                        clob_client,
-                        bracket.token_id_yes,
-                        timeout=timeout,
-                        max_retries=max_retries,
-                        backoff_base=backoff_base,
-                        sleep=sleep,
-                        log=log,
-                    )
-                except (ClobFetchError, ClobParseError) as exc:
-                    book_error = f"{type(exc).__name__}: {exc}"
+                token_id = bracket.token_id_yes
+                if token_id in prefetched_book_errors:
+                    book_error = prefetched_book_errors[token_id]
                     _log_struct(
                         log,
                         logging.ERROR,
                         "scan_bracket_book_failed",
                         market_id=market.id,
                         bracket_id=bracket.id,
-                        token_id_yes=bracket.token_id_yes,
+                        token_id_yes=token_id,
                         error=book_error,
                     )
+                else:
+                    book = prefetched_books.get(token_id)
+                    if book is None:
+                        try:
+                            book = fetch_book(
+                                clob_client,
+                                token_id,
+                                timeout=timeout,
+                                max_retries=max_retries,
+                                backoff_base=backoff_base,
+                                sleep=sleep,
+                                log=log,
+                            )
+                        except (ClobFetchError, ClobParseError) as exc:
+                            book_error = f"{type(exc).__name__}: {exc}"
+                            _log_struct(
+                                log,
+                                logging.ERROR,
+                                "scan_bracket_book_failed",
+                                market_id=market.id,
+                                bracket_id=bracket.id,
+                                token_id_yes=token_id,
+                                error=book_error,
+                            )
 
                 filled, expired_count = _update_open_orders_for_bracket(
                     conn,
@@ -899,7 +1021,7 @@ def run_scan(
 
                 scan_row_id = insert_scan_row(
                     conn,
-                    scan_id=scan_id,
+                    scan_id=pending.scan_id,
                     bracket_id=bracket.id,
                     p_model=float(p_model),
                     best_bid=best_bid,

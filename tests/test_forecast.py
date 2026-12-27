@@ -478,7 +478,7 @@ def test_fetch_ensemble_retries_transport_error():
     assert sleeps == [0.1]
 
 
-def test_forecast_client_caches_once_per_icao_and_target_date():
+def test_forecast_client_reuses_station_payload_across_target_dates():
     raw = load_fixture()
     calls: list[tuple[str, str]] = []
 
@@ -500,17 +500,20 @@ def test_forecast_client_caches_once_per_icao_and_target_date():
     assert r1 is r2
     assert len(calls) == 1
 
-    r3 = client.fetch(KLGA, "2026-12-22")
+    r3 = client.fetch_for_date_from_cache(KLGA, "2026-12-22")
     assert r3 is not r1
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert client.fetch(KLGA, "2026-12-22") is r3
+    assert client.fetch_for_date_from_cache(KLGA, "2026-12-21") is r1
+    assert len(calls) == 1
 
     r4 = client.fetch(EGLC, "2026-12-21")
     assert r4.icao == "EGLC"
-    assert len(calls) == 3
+    assert len(calls) == 2
 
     # repeat of first key stays cached
     assert client.fetch(KLGA, "2026-12-21") is r1
-    assert len(calls) == 3
+    assert len(calls) == 2
 
 
 # --------------------------------------------------------------------------

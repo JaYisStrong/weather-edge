@@ -108,6 +108,21 @@ def test_init_db_is_idempotent(conn):
     assert get_market(conn, mid) is not None
 
 
+def test_init_db_creates_scan_rows_bracket_id_index(conn):
+    indexes = {
+        row["name"]
+        for row in conn.execute("PRAGMA index_list(scan_rows)").fetchall()
+    }
+    assert "idx_scan_rows_bracket_id" in indexes
+    columns = [
+        row["name"]
+        for row in conn.execute(
+            "PRAGMA index_info(idx_scan_rows_bracket_id)"
+        ).fetchall()
+    ]
+    assert columns == ["bracket_id", "id"]
+
+
 def test_init_db_rejects_future_schema_version(conn):
     conn.execute("PRAGMA user_version = 99")
     with pytest.raises(RuntimeError):
@@ -166,6 +181,13 @@ def test_init_db_adds_running_max_column_to_legacy_v1_db(tmp_path):
         sr_cols = {row[1] for row in c.execute("PRAGMA table_info(scan_rows)").fetchall()}
         assert "running_max" in fr_cols
         assert "tick_size" in sr_cols
+        index_columns = [
+            row[2]
+            for row in c.execute(
+                "PRAGMA index_info(idx_scan_rows_bracket_id)"
+            ).fetchall()
+        ]
+        assert index_columns == ["bracket_id", "id"]
     finally:
         c.close()
 

@@ -1,6 +1,8 @@
 import copy
+import concurrent.futures
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -8,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+import wedge.paper as paper_module
 from wedge.db import (
     connect,
     get_bracket_by_token,
@@ -23,7 +26,7 @@ from wedge.db import (
     list_paper_orders,
     list_scan_rows,
 )
-from wedge.forecast import parse_ensemble_payload
+from wedge.forecast import ForecastClient, parse_ensemble_payload
 from wedge.gamma import ingest_event, parse_event
 from wedge.paper import floor_scan_bucket, run_scan
 from wedge.probability import GaussianModelV1
@@ -171,6 +174,26 @@ def run_scan_mocked(conn, state: dict, now: datetime, **kwargs):
         backoff_base=0.0,
         **kwargs,
     )
+
+
+def next_day_nyc_event() -> dict:
+    """Clone the NYC fixture as a distinct, still-active market for Dec 22."""
+    raw = copy.deepcopy(NYC_EVENT)
+    raw["id"] = "1585809"
+    raw["slug"] = raw["slug"].replace("december-21", "december-22")
+    raw["title"] = raw["title"].replace("December 21", "December 22")
+    raw["description"] = raw["description"].replace("on 21 Dec '26", "on 22 Dec '26")
+    raw["eventDate"] = "2026-12-22"
+    raw["endDate"] = "2026-12-22T12:00:00Z"
+    for market in raw["markets"]:
+        market["id"] = str(int(market["id"]) + 10000)
+        market["question"] = market["question"].replace(
+            "December 21", "December 22"
+        )
+        market["slug"] = market["slug"].replace("december-21", "december-22")
+        tokens = json.loads(market["clobTokenIds"])
+        market["clobTokenIds"] = json.dumps([f"{token}9" for token in tokens])
+    return raw
 
 
 def ingest_market_fixture(conn, path_or_event):
@@ -899,6 +922,226 @@ def test_ensemble_forecast_fetched_once_per_station_date_per_scan(conn):
     assert conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 22
+
+
+def test_scan_two_dates_same_station_fetches_forecast_once(conn):
+    state = make_state(events=[copy.deepcopy(NYC_EVENT), next_day_nyc_event()])
+    fetch_calls: list[tuple[str, str]] = []
+
+    class CountingForecastClient(ForecastClient):
+        def fetch(self, station, target_date_local):
+            fetch_calls.append((station.icao, target_date_local))
+            return super().fetch(station, target_date_local)
+
+    forecast_client = CountingForecastClient(
+        transport=make_transport(state),
+        sleep=lambda _seconds: None,
+        now=lambda: T_SCAN_1,
+        max_retries=0,
+        backoff_base=0.0,
+    )
+    summary = run_scan_mocked(
+        conn, state, T_SCAN_1, forecast_client=forecast_client
+    )
+
+    assert summary.markets_seen == 2
+    assert summary.markets_scanned == 2
+    assert summary.markets_failed == 0
+    assert summary.brackets_logged == 22
+    assert fetch_calls == [("KLGA", "2026-12-21")]
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 22
+    assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 2
+
+    for event_id, target_date in (
+        ("1585808", "2026-12-21"),
+        ("1585809", "2026-12-22"),
+    ):
+        market = get_market_by_event_id(conn, event_id)
+        assert market is not None and market.target_date_local == target_date
+        scan = get_scan(conn, market_id=market.id, scan_bucket=summary.scan_bucket)
+        assert scan is not None
+        runs = list_forecast_runs(conn, scan.id)
+        assert len(runs) == 1
+        run = runs[0]
+        assert run.fetched_at == "2026-12-21T23:47:00Z"
+        assert run.running_max is None
+
+        parsed_brackets = [
+            ParsedBracket(b.low, b.high, b.kind, market.unit)
+            for b in list_brackets(conn, market.id)
+        ]
+        forecast = parse_ensemble_payload(
+            FORECAST_RAW,
+            KLGA,
+            target_date,
+            fetched_at="2026-12-21T23:47:00Z",
+        )
+        expected = GaussianModelV1().predict(forecast, KLGA, parsed_brackets)
+        assert run.mu == pytest.approx(expected.mu)
+        assert run.sigma_ens == pytest.approx(expected.sigma_ens)
+        assert run.sigma_final == pytest.approx(expected.sigma_final)
+        assert run.n_ecmwf == expected.n_ecmwf
+        assert run.n_gfs == expected.n_gfs
+
+
+def test_scan_forecast_fetch_failure_is_reused_without_station_retry(conn, caplog):
+    state = make_state(events=[copy.deepcopy(NYC_EVENT), next_day_nyc_event()])
+    forecast_calls = 0
+
+    def failing_forecast(_request):
+        nonlocal forecast_calls
+        forecast_calls += 1
+        return httpx.Response(503, json={"error": "ensemble down"})
+
+    forecast_client = ForecastClient(
+        transport=httpx.MockTransport(failing_forecast),
+        sleep=lambda _seconds: None,
+        now=lambda: T_SCAN_1,
+        max_retries=0,
+        backoff_base=0.0,
+    )
+    with caplog.at_level(logging.ERROR, logger="wedge.paper"):
+        summary = run_scan_mocked(
+            conn, state, T_SCAN_1, forecast_client=forecast_client
+        )
+
+    assert summary.markets_seen == 2
+    assert summary.markets_scanned == 2
+    assert summary.markets_failed == 2
+    assert summary.brackets_logged == 0
+    assert summary.new_orders_placed == 0
+    assert forecast_calls == 1
+    assert state["clob_calls"] == []
+    assert conn.execute("SELECT COUNT(*) FROM forecast_runs").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM scan_rows").fetchone()[0] == 0
+    failures = structured_paper_events(caplog, "scan_market_failed")
+    assert len(failures) == 2
+    assert all(failure["stage"] == "forecast" for failure in failures)
+
+
+def test_concurrent_book_prefetch_matches_sequential_scan_results(monkeypatch):
+    class InlineExecutor:
+        def __init__(self, max_workers=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def submit(self, fn, *args, **kwargs):
+            future = concurrent.futures.Future()
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                future.set_exception(exc)
+            return future
+
+    def snapshot(conn):
+        scan_rows = conn.execute(
+            """
+            SELECT s.scan_bucket, b.token_id_yes, sr.p_model, sr.best_bid,
+                   sr.best_ask, sr.mid, sr.spread, sr.depth_at_bid,
+                   sr.tick_size, sr.qualifies, sr.reason_rejected
+            FROM scan_rows sr
+            JOIN scans s ON s.id = sr.scan_id
+            JOIN brackets b ON b.id = sr.bracket_id
+            ORDER BY s.scan_bucket, b.token_id_yes
+            """
+        ).fetchall()
+        orders = conn.execute(
+            """
+            SELECT s.scan_bucket, b.token_id_yes, po.limit_price, po.shares,
+                   po.status, po.created_at, po.filled_at, po.fill_basis
+            FROM paper_orders po
+            JOIN scan_rows sr ON sr.id = po.scan_row_id
+            JOIN scans s ON s.id = sr.scan_id
+            JOIN brackets b ON b.id = sr.bracket_id
+            ORDER BY s.scan_bucket, b.token_id_yes
+            """
+        ).fetchall()
+        return (
+            [tuple(row) for row in scan_rows],
+            [tuple(row) for row in orders],
+        )
+
+    def run_sequence(*, parallel: bool):
+        conn = connect(":memory:")
+        init_db(conn)
+        state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+        try:
+            if parallel:
+                original_fetch_book = paper_module.fetch_book
+                real_executor = concurrent.futures.ThreadPoolExecutor
+                barrier = threading.Barrier(2, timeout=5)
+                lock = threading.Lock()
+                thread_ids: set[int] = set()
+                scan_fetch_calls = 0
+                max_workers_seen: list[int | None] = []
+
+                def recording_executor(*args, **kwargs):
+                    max_workers_seen.append(
+                        kwargs.get("max_workers", args[0] if args else None)
+                    )
+                    return real_executor(*args, **kwargs)
+
+                def probing_fetch_book(client, token_id, **kwargs):
+                    nonlocal scan_fetch_calls
+                    with lock:
+                        scan_fetch_calls += 1
+                        should_wait = scan_fetch_calls <= 2
+                        thread_ids.add(threading.get_ident())
+                    if should_wait:
+                        barrier.wait()
+                    return original_fetch_book(client, token_id, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        concurrent.futures,
+                        "ThreadPoolExecutor",
+                        recording_executor,
+                    )
+                    patch.setattr(
+                        paper_module, "fetch_book", probing_fetch_book
+                    )
+                    first = run_scan_mocked(conn, state, T_SCAN_1)
+                    state["books"][TARGET_TOKEN] = qualifying_book(
+                        TARGET_TOKEN, ask="0.21"
+                    )
+                    scan_fetch_calls = 0
+                    second = run_scan_mocked(conn, state, T_SCAN_2)
+            else:
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        concurrent.futures,
+                        "ThreadPoolExecutor",
+                        InlineExecutor,
+                    )
+                    first = run_scan_mocked(conn, state, T_SCAN_1)
+                    state["books"][TARGET_TOKEN] = qualifying_book(
+                        TARGET_TOKEN, ask="0.21"
+                    )
+                    second = run_scan_mocked(conn, state, T_SCAN_2)
+
+            if parallel:
+                assert max_workers_seen == [10, 10]
+                assert len(thread_ids) >= 2
+            return snapshot(conn), (first, second)
+        finally:
+            conn.close()
+
+    sequential = run_sequence(parallel=False)
+    concurrent_result = run_sequence(parallel=True)
+
+    # The concurrent run actually overlapped two /book fetches and bounded
+    # the pool to 10 workers, then produced the same DB state and counters.
+    assert concurrent_result[0] == sequential[0]
+    assert concurrent_result[1] == sequential[1]
+    scan_rows, orders = concurrent_result[0]
+    assert len(scan_rows) == 22
+    assert len(orders) == 1 and orders[0][4] == "filled"
 
 
 def test_clob_book_fetch_failure_still_logs_every_bracket(conn, caplog):

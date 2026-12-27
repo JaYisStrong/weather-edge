@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,6 +41,7 @@ from wedge.pricing import maker_bid
 _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 _DEFAULT_LOG_TAIL_LINES = 500
+_LOG_TAIL_BYTES = 64 * 1024
 _REQUIRED_TABLES = {
     "markets",
     "brackets",
@@ -503,8 +503,25 @@ def parse_scan_log_status(
         raise ValueError("max_lines must be positive")
 
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            tail = deque(handle, maxlen=max_lines)
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            file_size = handle.tell()
+            start = max(0, file_size - _LOG_TAIL_BYTES)
+            if start > 0:
+                handle.seek(start - 1)
+                preceding_byte = handle.read(1)
+                handle.seek(start)
+                raw_tail = handle.read(_LOG_TAIL_BYTES)
+                if preceding_byte != b"\n":
+                    newline_index = raw_tail.find(b"\n")
+                    raw_tail = (
+                        raw_tail[newline_index + 1 :]
+                        if newline_index != -1
+                        else b""
+                    )
+            else:
+                handle.seek(0)
+                raw_tail = handle.read(_LOG_TAIL_BYTES)
     except OSError as exc:
         return ScanLogStatus(
             timestamp=None,
@@ -513,6 +530,9 @@ def parse_scan_log_status(
             status="unavailable",
             detail=f"log read failed: {exc}",
         )
+
+    lines = raw_tail.decode("utf-8", errors="replace").splitlines()
+    tail = lines[-max_lines:]
 
     for line in reversed(tail):
         match = _LOG_LINE_RE.match(line.strip())

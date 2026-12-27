@@ -392,6 +392,35 @@ def _get_json_with_retry(
     raise ForecastFetchError(f"GET {url} failed: {last_error}")  # pragma: no cover
 
 
+def _fetch_ensemble_payload(
+    station: Station,
+    *,
+    forecast_days: int,
+    timeout: float,
+    max_retries: int,
+    backoff_base: float,
+    transport: httpx.BaseTransport | None,
+    sleep: Callable[[float], None],
+    now: Callable[[], datetime] | None,
+    log: logging.Logger,
+) -> tuple[dict[str, Any], str]:
+    """Fetch one 3-day ensemble payload plus its fetch timestamp."""
+    params = build_ensemble_params(station, forecast_days=forecast_days)
+    payload = _get_json_with_retry(
+        FORECAST_BASE_URL,
+        params,
+        station=station,
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        transport=transport,
+        sleep=sleep,
+        log=log,
+    )
+    fetched_at = _utc_iso(now()) if now is not None else utc_now_iso()
+    return payload, fetched_at
+
+
 def fetch_ensemble(
     station: Station,
     target_date_local: str,
@@ -408,19 +437,17 @@ def fetch_ensemble(
     log: logging.Logger = logger,
 ) -> EnsembleForecast:
     """Fetch ensemble data for one station/day and reduce to member maxes."""
-    params = build_ensemble_params(station, forecast_days=forecast_days)
-    payload = _get_json_with_retry(
-        FORECAST_BASE_URL,
-        params,
-        station=station,
+    payload, fetched_at = _fetch_ensemble_payload(
+        station,
+        forecast_days=forecast_days,
         timeout=timeout,
         max_retries=max_retries,
         backoff_base=backoff_base,
         transport=transport,
         sleep=sleep,
+        now=now,
         log=log,
     )
-    fetched_at = _utc_iso(now()) if now is not None else utc_now_iso()
     return parse_ensemble_payload(
         payload,
         station,
@@ -434,7 +461,7 @@ def fetch_ensemble(
 
 @dataclass
 class ForecastClient:
-    """Per-scan ensemble client caching one fetch per (icao, target_date_local)."""
+    """Per-scan ensemble client caching one payload fetch per station ICAO."""
 
     forecast_days: int = DEFAULT_FORECAST_DAYS
     timeout: float = HTTP_TIMEOUT_SECONDS
@@ -447,15 +474,16 @@ class ForecastClient:
     min_coverage: float = DEFAULT_MIN_VALID_COVERAGE
     log: logging.Logger = field(default=logger)
     _cache: dict[tuple[str, str], EnsembleForecast] = field(default_factory=dict, init=False, repr=False)
+    _payload_cache: dict[str, tuple[dict[str, Any], str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
-    def fetch(self, station: Station, target_date_local: str) -> EnsembleForecast:
-        key = (station.icao, target_date_local)
-        cached = self._cache.get(key)
+    def _station_payload(self, station: Station) -> tuple[dict[str, Any], str]:
+        cached = self._payload_cache.get(station.icao)
         if cached is not None:
             return cached
-        result = fetch_ensemble(
+        payload, fetched_at = _fetch_ensemble_payload(
             station,
-            target_date_local,
             forecast_days=self.forecast_days,
             timeout=self.timeout,
             max_retries=self.max_retries,
@@ -463,9 +491,53 @@ class ForecastClient:
             transport=self.transport,
             sleep=self.sleep,
             now=self.now,
+            log=self.log,
+        )
+        self._payload_cache[station.icao] = (payload, fetched_at)
+        return payload, fetched_at
+
+    def _parse_and_cache(
+        self,
+        station: Station,
+        target_date_local: str,
+        payload: dict[str, Any],
+        fetched_at: str,
+    ) -> EnsembleForecast:
+        key = (station.icao, target_date_local)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        result = parse_ensemble_payload(
+            payload,
+            station,
+            target_date_local,
+            fetched_at=fetched_at,
             min_valid_hours=self.min_valid_hours,
             min_coverage=self.min_coverage,
             log=self.log,
         )
         self._cache[key] = result
         return result
+
+    def fetch(self, station: Station, target_date_local: str) -> EnsembleForecast:
+        """Fetch one station/day forecast, reusing the station's 3-day payload."""
+        key = (station.icao, target_date_local)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        payload, fetched_at = self._station_payload(station)
+        return self._parse_and_cache(station, target_date_local, payload, fetched_at)
+
+    def fetch_for_date_from_cache(
+        self, station: Station, target_date_local: str
+    ) -> EnsembleForecast:
+        """Parse another date from an already-fetched station payload."""
+        key = (station.icao, target_date_local)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        cached_payload = self._payload_cache.get(station.icao)
+        if cached_payload is None:
+            return self.fetch(station, target_date_local)
+        payload, fetched_at = cached_payload
+        return self._parse_and_cache(station, target_date_local, payload, fetched_at)
