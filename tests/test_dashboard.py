@@ -804,3 +804,47 @@ def test_bracket_ladder_uses_stored_sub_penny_tick_size():
         assert ladder.rows[0].maker_bid == Decimal("0.011")
     finally:
         conn.close()
+
+
+def test_parse_scan_log_status_reads_only_tail_of_large_log(tmp_path, monkeypatch):
+    log_path = tmp_path / "wedge.log"
+    early = (
+        "2026-01-01T00:00:00Z INFO wedge.cli scan_complete "
+        '{"scan_bucket":"2026-01-01T00:00:00Z","markets_seen":1}\n'
+    )
+    filler_line = "2026-01-01T00:00:01Z INFO wedge.other noise " + ("x" * 180) + "\n"
+    filler = filler_line * 4000
+    late = (
+        "2026-12-22T16:10:00Z INFO wedge.cli scan_complete "
+        '{"scan_bucket":"2026-12-22T16:00:00Z","markets_seen":2,"markets_scanned":2,'
+        '"brackets_logged":11,"fills_updated":0,"new_orders_placed":1}\n'
+    )
+    log_path.write_text(early + filler + late, encoding="utf-8")
+    assert log_path.stat().st_size > 128 * 1024
+
+    read_sizes: list[int] = []
+    real_open = Path.open
+
+    def tracked_open(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if self == log_path and "b" in mode:
+            real_read = handle.read
+
+            def tracked_read(size=-1):
+                data = real_read(size)
+                read_sizes.append(len(data))
+                return data
+
+            handle.read = tracked_read  # type: ignore[method-assign]
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    status = parse_scan_log_status(log_path)
+
+    assert status.event == "scan_complete"
+    assert status.timestamp == "2026-12-22T16:10:00Z"
+    assert status.detail is not None
+    assert "scan_bucket=2026-12-22T16:00:00Z" in status.detail
+    # Should read only the ~64KB tail (+ a 1-byte boundary probe), not the whole file.
+    assert sum(read_sizes) <= 70 * 1024
+    assert sum(read_sizes) < log_path.stat().st_size // 2

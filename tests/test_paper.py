@@ -1170,3 +1170,211 @@ def test_clob_book_fetch_failure_still_logs_every_bracket(conn, caplog):
     assert target_row.best_bid is None and target_row.best_ask is None
     assert target_row.p_model == pytest.approx(EXPECTED_P_BY_LABEL[TARGET_LABEL])
     assert "scan_bracket_book_failed" in caplog.text
+
+
+def test_two_active_dates_same_station_fetch_forecast_once_per_scan(conn):
+    first = copy.deepcopy(NYC_EVENT)
+    second = copy.deepcopy(NYC_EVENT)
+    second["id"] = "1585809"
+    second["slug"] = "highest-temperature-in-nyc-on-december-22-2026"
+    second["title"] = "Highest temperature in NYC on December 22?"
+    second["eventDate"] = "2026-12-22"
+    second["endDate"] = "2026-12-22T12:00:00Z"
+    second["description"] = second["description"].replace(
+        "on 21 Dec '26", "on 22 Dec '26"
+    ).replace(
+        "date=2026-12-22T08:00:00Z&hours=30",
+        "date=2026-12-23T08:00:00Z&hours=30",
+    )
+    for market_raw in second["markets"]:
+        market_raw["id"] = str(int(market_raw["id"]) + 100000)
+        market_raw["question"] = market_raw["question"].replace("December 21", "December 22")
+        market_raw["slug"] = market_raw["slug"].replace("december-21-2026", "december-22-2026")
+        market_raw["endDate"] = "2026-12-22T12:00:00Z"
+        tokens = json.loads(market_raw["clobTokenIds"])
+        market_raw["clobTokenIds"] = json.dumps([token + "22" for token in tokens])
+
+    state = make_state(events=[first, second])
+    forecast_fetch_calls: list[tuple[str, str]] = []
+
+    class CountingForecastClient(ForecastClient):
+        def fetch(self, station, target_date_local):
+            forecast_fetch_calls.append((station.icao, target_date_local))
+            return super().fetch(station, target_date_local)
+
+    client = CountingForecastClient(
+        transport=make_transport(state),
+        sleep=lambda _s: None,
+        now=lambda: T_SCAN_1,
+    )
+    summary = run_scan(
+        conn,
+        now=T_SCAN_1,
+        transport=make_transport(state),
+        forecast_client=client,
+        sleep=lambda _s: None,
+        max_retries=0,
+        backoff_base=0.0,
+    )
+
+    assert summary.markets_seen == 2
+    assert summary.markets_scanned == 2
+    # One station-level fetch call in this scan; the second date is parsed from
+    # the cached 3-day payload.
+    assert forecast_fetch_calls == [("KLGA", "2026-12-21")]
+    assert state["forecast_calls"] == 1
+    assert len(state["clob_calls"]) == 22
+
+    runs = conn.execute(
+        """
+        SELECT m.target_date_local, fr.fetched_at, fr.n_ecmwf, fr.n_gfs
+        FROM forecast_runs fr
+        JOIN markets m ON m.id = fr.market_id
+        ORDER BY m.target_date_local
+        """
+    ).fetchall()
+    assert [row["target_date_local"] for row in runs] == ["2026-12-21", "2026-12-22"]
+    assert all(int(row["n_ecmwf"]) == 50 and int(row["n_gfs"]) == 30 for row in runs)
+
+
+def test_concurrent_book_prefetch_produces_identical_scan_rows_and_orders(conn):
+    import threading
+
+    baseline_state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+    baseline_summary = run_scan_mocked(conn, baseline_state, T_SCAN_1)
+
+    market = get_market_by_event_id(conn, "1585808")
+    assert market is not None
+    scan = get_scan(conn, market_id=market.id, scan_bucket=baseline_summary.scan_bucket)
+    assert scan is not None
+    baseline_rows = {
+        label: {
+            "p_model": row.p_model,
+            "best_bid": row.best_bid,
+            "best_ask": row.best_ask,
+            "mid": row.mid,
+            "spread": row.spread,
+            "depth_at_bid": row.depth_at_bid,
+            "tick_size": row.tick_size,
+            "qualifies": row.qualifies,
+            "reason_rejected": row.reason_rejected,
+        }
+        for label, row in scan_rows_by_label(conn, scan.id).items()
+    }
+    baseline_orders = [
+        (
+            row["label"],
+            row["limit_price"],
+            row["shares"],
+            row["status"],
+        )
+        for row in conn.execute(
+            """
+            SELECT b.label, po.limit_price, po.shares, po.status
+            FROM paper_orders po
+            JOIN scan_rows sr ON sr.id = po.scan_row_id
+            JOIN brackets b ON b.id = sr.bracket_id
+            ORDER BY b.label, po.id
+            """
+        ).fetchall()
+    ]
+
+    concurrent_conn = connect(":memory:")
+    init_db(concurrent_conn)
+    try:
+        state = make_state(books={TARGET_TOKEN: qualifying_book(TARGET_TOKEN)})
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        release = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            host = request.url.host
+            path = request.url.path
+            state["requests"].append((host, path, dict(request.url.params)))
+            if host == "gamma-api.polymarket.com" and path == "/events":
+                state["gamma_calls"] += 1
+                return httpx.Response(200, json=copy.deepcopy(state["gamma_events"]))
+            if host == "ensemble-api.open-meteo.com" and path == "/v1/ensemble":
+                state["forecast_calls"] += 1
+                payload = copy.deepcopy(FORECAST_RAW)
+                payload["timezone"] = request.url.params.get("timezone", payload["timezone"])
+                return httpx.Response(200, json=payload)
+            if host == "clob.polymarket.com" and path == "/book":
+                token = request.url.params.get("token_id")
+                state["clob_calls"].append(token)
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    # Block briefly so worker threads overlap when prefetching.
+                    release.wait(timeout=0.2)
+                    entry = state["books"].get(token)
+                    if callable(entry):
+                        entry = entry(request)
+                    if entry is None:
+                        entry = empty_book(token)
+                    if isinstance(entry, httpx.Response):
+                        return entry
+                    return httpx.Response(200, json=copy.deepcopy(entry))
+                finally:
+                    with lock:
+                        in_flight -= 1
+                        if len(state["clob_calls"]) >= 11:
+                            release.set()
+            return httpx.Response(404, json={"error": "unexpected route", "url": str(request.url)})
+
+        summary = run_scan(
+            concurrent_conn,
+            now=T_SCAN_1,
+            transport=httpx.MockTransport(handler),
+            sleep=lambda _s: None,
+            max_retries=0,
+            backoff_base=0.0,
+        )
+
+        market2 = get_market_by_event_id(concurrent_conn, "1585808")
+        assert market2 is not None
+        scan2 = get_scan(concurrent_conn, market_id=market2.id, scan_bucket=summary.scan_bucket)
+        assert scan2 is not None
+        rows = {
+            label: {
+                "p_model": row.p_model,
+                "best_bid": row.best_bid,
+                "best_ask": row.best_ask,
+                "mid": row.mid,
+                "spread": row.spread,
+                "depth_at_bid": row.depth_at_bid,
+                "tick_size": row.tick_size,
+                "qualifies": row.qualifies,
+                "reason_rejected": row.reason_rejected,
+            }
+            for label, row in scan_rows_by_label(concurrent_conn, scan2.id).items()
+        }
+        orders = [
+            (
+                row["label"],
+                row["limit_price"],
+                row["shares"],
+                row["status"],
+            )
+            for row in concurrent_conn.execute(
+                """
+                SELECT b.label, po.limit_price, po.shares, po.status
+                FROM paper_orders po
+                JOIN scan_rows sr ON sr.id = po.scan_row_id
+                JOIN brackets b ON b.id = sr.bracket_id
+                ORDER BY b.label, po.id
+                """
+            ).fetchall()
+        ]
+    finally:
+        concurrent_conn.close()
+
+    assert max_in_flight > 1
+    assert summary.scan_bucket == baseline_summary.scan_bucket
+    assert summary.brackets_logged == baseline_summary.brackets_logged
+    assert summary.new_orders_placed == baseline_summary.new_orders_placed
+    assert rows == baseline_rows
+    assert orders == baseline_orders
