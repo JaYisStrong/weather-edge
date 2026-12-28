@@ -1,0 +1,13 @@
+{
+  "meta": {
+    "url": "https://data-api.polymarket.com/trades?market=0x023d8d4ead8c80235f7413bbd12c8e1224000b00000000000000000000000000&limit=20&takerOnly=false",
+    "status": 410,
+    "content_type": "application/json",
+    "fetched_utc": "2026-12-28T09:50:13Z"
+  },
+  "body": {
+    "error": "Data API v1 has been retired",
+    "migration": "https://data-api.polymarket.com/v2/",
+    "docs": "https://docs.polymarket.com/api-reference/data-api/overview"
+  }
+}

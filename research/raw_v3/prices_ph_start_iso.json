@@ -1,0 +1,13 @@
+{
+  "meta": {
+    "url": "https://data-api.polymarket.com/v2/prices-history?token_id=1013378635505576756370534350060160571080958460393798478048838170667080744960&start=2026-12-20T00%3A00%3A00Z&end=2026-12-23T00%3A00%3A00Z",
+    "status": 400,
+    "fetched": "2026-12-28T09:51:00Z"
+  },
+  "body": {
+    "error": "Failed to deserialize query string: end: invalid digit found in string",
+    "code": "invalid_request",
+    "retryable": false,
+    "trace_id": "5b0338339aaa45dc8df4610b2a159674"
+  }
+}

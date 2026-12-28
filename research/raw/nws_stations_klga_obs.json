@@ -1,0 +1,327 @@
+{
+  "meta": {
+    "url": "https://api.weather.gov/stations/KLGA/observations?limit=2",
+    "status": 200,
+    "headers": {
+      "server": "nginx",
+      "content-type": "application/geo+json",
+      "access-control-allow-origin": "*",
+      "access-control-expose-headers": "X-Correlation-Id, X-Request-Id, X-Server-Id",
+      "x-request-id": "01a2bc04-a4c6-77ec-ab64-fa367413dd9f",
+      "x-correlation-id": "aef33509",
+      "x-server-id": "vm-bldr-api-ops-app1.ncep.noaa.gov",
+      "content-encoding": "gzip",
+      "content-length": "1343",
+      "cache-control": "public, max-age=300, s-maxage=120",
+      "expires": "Mon, 28 Dec 2026 09:44:10 GMT",
+      "date": "Mon, 28 Dec 2026 09:39:10 GMT",
+      "connection": "keep-alive",
+      "vary": "Accept-Encoding, Accept,Feature-Flags,Accept-Language",
+      "x-edge-request-id": "191b3de9",
+      "strict-transport-security": "max-age=31536000 ; includeSubDomains ; preload"
+    }
+  },
+  "body": {
+    "@context": [
+      "https://geojson.org/geojson-ld/geojson-context.jsonld",
+      {
+        "@version": "1.1",
+        "wx": "https://api.weather.gov/ontology#",
+        "s": "https://schema.org/",
+        "geo": "http://www.opengis.net/ont/geosparql#",
+        "unit": "http://codes.wmo.int/common/unit/",
+        "@vocab": "https://api.weather.gov/ontology#",
+        "geometry": {
+          "@id": "s:GeoCoordinates",
+          "@type": "geo:wktLiteral"
+        },
+        "city": "s:addressLocality",
+        "state": "s:addressRegion",
+        "distance": {
+          "@id": "s:Distance",
+          "@type": "s:QuantitativeValue"
+        },
+        "bearing": {
+          "@type": "s:QuantitativeValue"
+        },
+        "value": {
+          "@id": "s:value"
+        },
+        "unitCode": {
+          "@id": "s:unitCode",
+          "@type": "@id"
+        },
+        "forecastOffice": {
+          "@type": "@id"
+        },
+        "forecastGridData": {
+          "@type": "@id"
+        },
+        "publicZone": {
+          "@type": "@id"
+        },
+        "county": {
+          "@type": "@id"
+        }
+      }
+    ],
+    "type": "FeatureCollection",
+    "features": [
+      {
+        "id": "https://api.weather.gov/stations/KLGA/observations/2026-12-28T09:00:00+00:00",
+        "type": "Feature",
+        "geometry": {
+          "type": "Point",
+          "coordinates": [
+            -73.88,
+            40.78
+          ]
+        },
+        "properties": {
+          "@id": "https://api.weather.gov/stations/KLGA/observations/2026-12-28T09:00:00+00:00",
+          "@type": "wx:ObservationStation",
+          "elevation": {
+            "unitCode": "wmoUnit:m",
+            "value": 9
+          },
+          "station": "https://api.weather.gov/stations/KLGA",
+          "stationId": "KLGA",
+          "stationName": "New York, La Guardia Airport",
+          "provider": "ASOS-HFM",
+          "subProvider": "",
+          "timestamp": "2026-12-28T09:00:00+00:00",
+          "rawMessage": "",
+          "textDescription": "Light Rain and Fog/Mist",
+          "icon": "https://api.weather.gov/icons/land/night/rain?size=medium",
+          "presentWeather": [
+            {
+              "intensity": "light",
+              "modifier": null,
+              "weather": "rain",
+              "rawString": "-RA"
+            },
+            {
+              "intensity": null,
+              "modifier": null,
+              "weather": "fog_mist",
+              "rawString": "BR"
+            }
+          ],
+          "temperature": {
+            "unitCode": "wmoUnit:degC",
+            "value": 7,
+            "qualityControl": "V"
+          },
+          "dewpoint": {
+            "unitCode": "wmoUnit:degC",
+            "value": 6,
+            "qualityControl": "V"
+          },
+          "windDirection": {
+            "unitCode": "wmoUnit:degree_(angle)",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "windSpeed": {
+            "unitCode": "wmoUnit:km_h-1",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "windGust": {
+            "unitCode": "wmoUnit:km_h-1",
+            "value": 59.256,
+            "qualityControl": "S"
+          },
+          "barometricPressure": {
+            "unitCode": "wmoUnit:Pa",
+            "value": 101591.66,
+            "qualityControl": "V"
+          },
+          "seaLevelPressure": {
+            "unitCode": "wmoUnit:Pa",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "visibility": {
+            "unitCode": "wmoUnit:m",
+            "value": 5632.7,
+            "qualityControl": "C"
+          },
+          "maxTemperatureLast24Hours": {
+            "unitCode": "wmoUnit:degC",
+            "value": null
+          },
+          "minTemperatureLast24Hours": {
+            "unitCode": "wmoUnit:degC",
+            "value": null
+          },
+          "precipitationLast3Hours": {
+            "unitCode": "wmoUnit:mm",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "relativeHumidity": {
+            "unitCode": "wmoUnit:percent",
+            "value": 93.352225938757,
+            "qualityControl": "V"
+          },
+          "windChill": {
+            "unitCode": "wmoUnit:degC",
+            "value": null,
+            "qualityControl": "V"
+          },
+          "heatIndex": {
+            "unitCode": "wmoUnit:degC",
+            "value": null,
+            "qualityControl": "V"
+          },
+          "cloudLayers": [
+            {
+              "base": {
+                "unitCode": "wmoUnit:m",
+                "value": 274.32
+              },
+              "amount": "OVC"
+            }
+          ]
+        }
+      },
+      {
+        "id": "https://api.weather.gov/stations/KLGA/observations/2026-12-28T08:35:00+00:00",
+        "type": "Feature",
+        "geometry": {
+          "type": "Point",
+          "coordinates": [
+            -73.88,
+            40.78
+          ]
+        },
+        "properties": {
+          "@id": "https://api.weather.gov/stations/KLGA/observations/2026-12-28T08:35:00+00:00",
+          "@type": "wx:ObservationStation",
+          "elevation": {
+            "unitCode": "wmoUnit:m",
+            "value": 9
+          },
+          "station": "https://api.weather.gov/stations/KLGA",
+          "stationId": "KLGA",
+          "stationName": "New York, La Guardia Airport",
+          "provider": "ASOS-HFM",
+          "subProvider": "",
+          "timestamp": "2026-12-28T08:35:00+00:00",
+          "rawMessage": "",
+          "textDescription": "Light Rain and Fog/Mist",
+          "icon": "https://api.weather.gov/icons/land/night/rain?size=medium",
+          "presentWeather": [
+            {
+              "intensity": "light",
+              "modifier": null,
+              "weather": "rain",
+              "rawString": "-RA"
+            },
+            {
+              "intensity": null,
+              "modifier": null,
+              "weather": "fog_mist",
+              "rawString": "BR"
+            }
+          ],
+          "temperature": {
+            "unitCode": "wmoUnit:degC",
+            "value": 7,
+            "qualityControl": "V"
+          },
+          "dewpoint": {
+            "unitCode": "wmoUnit:degC",
+            "value": 6,
+            "qualityControl": "V"
+          },
+          "windDirection": {
+            "unitCode": "wmoUnit:degree_(angle)",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "windSpeed": {
+            "unitCode": "wmoUnit:km_h-1",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "windGust": {
+            "unitCode": "wmoUnit:km_h-1",
+            "value": 57.42,
+            "qualityControl": "S"
+          },
+          "barometricPressure": {
+            "unitCode": "wmoUnit:Pa",
+            "value": 101659.39,
+            "qualityControl": "V"
+          },
+          "seaLevelPressure": {
+            "unitCode": "wmoUnit:Pa",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "visibility": {
+            "unitCode": "wmoUnit:m",
+            "value": 4023.36,
+            "qualityControl": "C"
+          },
+          "maxTemperatureLast24Hours": {
+            "unitCode": "wmoUnit:degC",
+            "value": null
+          },
+          "minTemperatureLast24Hours": {
+            "unitCode": "wmoUnit:degC",
+            "value": null
+          },
+          "precipitationLast3Hours": {
+            "unitCode": "wmoUnit:mm",
+            "value": null,
+            "qualityControl": "Z"
+          },
+          "relativeHumidity": {
+            "unitCode": "wmoUnit:percent",
+            "value": 93.352225938757,
+            "qualityControl": "V"
+          },
+          "windChill": {
+            "unitCode": "wmoUnit:degC",
+            "value": null,
+            "qualityControl": "V"
+          },
+          "heatIndex": {
+            "unitCode": "wmoUnit:degC",
+            "value": null,
+            "qualityControl": "V"
+          },
+          "cloudLayers": [
+            {
+              "base": {
+                "unitCode": "wmoUnit:m",
+                "value": 274.32
+              },
+              "amount": "BKN"
+            },
+            {
+              "base": {
+                "unitCode": "wmoUnit:m",
+                "value": 335.28
+              },
+              "amount": "BKN"
+            },
+            {
+              "base": {
+                "unitCode": "wmoUnit:m",
+                "value": 701.04
+              },
+              "amount": "OVC"
+            }
+          ]
+        }
+      }
+    ],
+    "pagination": {
+      "next": "https://api.weather.gov/stations/KLGA/observations?cursor=eyJzIjoiMjAyNi0xMi0yOFQwODozNTowMCswMDowMCJ9"
+    }
+  }
+}

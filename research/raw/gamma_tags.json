@@ -1,0 +1,196 @@
+{
+  "meta": {
+    "url": "https://gamma-api.polymarket.com/tags?limit=20",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "910",
+      "connection": "keep-alive",
+      "cache-control": "public, max-age=1800",
+      "content-encoding": "gzip",
+      "date": "Mon, 28 Dec 2026 09:39:07 GMT",
+      "x-envoy-upstream-service-time": "3",
+      "server": "istio-envoy",
+      "vary": "Accept-Encoding,Origin",
+      "x-cache": "Miss from cloudfront",
+      "via": "1.1 f470f46b2ca07018a472544b8b3c06d0.cloudfront.net (CloudFront)",
+      "x-amz-cf-pop": "LAX54-P12",
+      "alt-svc": "h3=\":443\"; ma=86400",
+      "x-amz-cf-id": "oVliZw2y9oamlps4KxR434YJC6GEieYYgiDwmc2QpsDZs4VDOA35zg=="
+    }
+  },
+  "body": [
+    {
+      "id": "2",
+      "label": "Politics",
+      "slug": "politics",
+      "forceShow": false,
+      "publishedAt": "2023-10-25 18:55:50.674+00",
+      "updatedBy": 13,
+      "createdAt": "2023-10-25T18:55:50.681Z",
+      "updatedAt": "2026-12-22T15:00:04.450972Z",
+      "forceHide": true
+    },
+    {
+      "id": "3",
+      "label": "video games",
+      "slug": "video-games",
+      "publishedAt": "2023-11-02 21:02:48.659+00",
+      "createdAt": "2023-11-02T21:02:48.665Z",
+      "updatedAt": "2026-12-22T15:00:04.456035Z"
+    },
+    {
+      "id": "7",
+      "label": "zuck",
+      "slug": "zuck",
+      "publishedAt": "2023-11-02 21:02:59.886+00",
+      "createdAt": "2023-11-02T21:02:59.893Z",
+      "updatedAt": "2026-12-22T15:00:04.472166Z"
+    },
+    {
+      "id": "10",
+      "label": "football",
+      "slug": "football",
+      "publishedAt": "2023-11-02 21:03:21.116+00",
+      "updatedBy": 15,
+      "createdAt": "2023-11-02T21:03:21.126Z",
+      "updatedAt": "2026-12-22T15:00:04.479912Z",
+      "forceHide": true
+    },
+    {
+      "id": "20",
+      "label": "blockchain",
+      "slug": "blockchain",
+      "publishedAt": "2023-11-02 21:03:53.702+00",
+      "createdAt": "2023-11-02T21:03:53.72Z",
+      "updatedAt": "2026-12-22T15:00:06.061904Z"
+    },
+    {
+      "id": "22",
+      "label": "technology",
+      "slug": "technology",
+      "publishedAt": "2023-11-02 21:03:55.067+00",
+      "createdAt": "2023-11-02T21:03:55.073Z",
+      "updatedAt": "2026-12-22T15:00:06.07212Z"
+    },
+    {
+      "id": "36",
+      "label": "gaming",
+      "slug": "gaming",
+      "publishedAt": "2023-11-02 21:07:10.779+00",
+      "createdAt": "2023-11-02T21:07:10.793Z",
+      "updatedAt": "2026-12-22T15:00:07.619257Z"
+    },
+    {
+      "id": "41",
+      "label": "predictions",
+      "slug": "predictions",
+      "publishedAt": "2023-11-02 21:11:09.19+00",
+      "updatedBy": 13,
+      "createdAt": "2023-11-02T21:11:09.194Z",
+      "updatedAt": "2026-12-22T15:00:07.661746Z",
+      "forceHide": true
+    },
+    {
+      "id": "42",
+      "label": "software updates",
+      "slug": "software-updates",
+      "publishedAt": "2023-11-02 21:11:52.684+00",
+      "createdAt": "2023-11-02T21:11:52.696Z",
+      "updatedAt": "2026-12-22T15:00:07.667291Z"
+    },
+    {
+      "id": "949",
+      "label": "zhu su",
+      "slug": "zhu-su",
+      "publishedAt": "2024-02-01 21:45:05.682+00",
+      "createdAt": "2024-02-01T21:45:05.699Z",
+      "updatedAt": "2026-12-22T16:09:43.546885Z"
+    },
+    {
+      "id": "11",
+      "label": "jets",
+      "slug": "jets",
+      "publishedAt": "2023-11-02 21:03:22.189+00",
+      "createdAt": "2023-11-02T21:03:22.197Z",
+      "updatedAt": "2026-12-22T16:45:44.309023Z"
+    },
+    {
+      "id": "71",
+      "label": "Aliens",
+      "slug": "aliens",
+      "forceShow": false,
+      "publishedAt": "2023-11-02 21:16:18.133+00",
+      "createdAt": "2023-11-02T21:16:18.145Z",
+      "updatedAt": "2026-12-22T16:45:57.288297Z",
+      "isCarousel": false
+    },
+    {
+      "id": "52",
+      "label": "film industry",
+      "slug": "film-industry",
+      "publishedAt": "2023-11-02 21:14:38.92+00",
+      "createdAt": "2023-11-02T21:14:38.925Z",
+      "updatedAt": "2026-12-22T15:00:09.148395Z"
+    },
+    {
+      "id": "64",
+      "label": "Esports",
+      "slug": "esports",
+      "forceShow": false,
+      "publishedAt": "2023-11-02 21:15:31.924+00",
+      "createdAt": "2023-11-02T21:15:31.93Z",
+      "updatedAt": "2026-12-22T15:00:09.194623Z"
+    },
+    {
+      "id": "66",
+      "label": "north america",
+      "slug": "north-america",
+      "publishedAt": "2023-11-02 21:15:33.309+00",
+      "createdAt": "2023-11-02T21:15:33.337Z",
+      "updatedAt": "2026-12-22T15:00:09.202678Z"
+    },
+    {
+      "id": "67",
+      "label": "lol worlds 2023",
+      "slug": "lol-worlds-2023",
+      "publishedAt": "2023-11-02 21:15:34.07+00",
+      "createdAt": "2023-11-02T21:15:34.076Z",
+      "updatedAt": "2026-12-22T15:00:10.745787Z"
+    },
+    {
+      "id": "68",
+      "label": "uaw",
+      "slug": "uaw",
+      "publishedAt": "2023-11-02 21:15:41.415+00",
+      "createdAt": "2023-11-02T21:15:41.423Z",
+      "updatedAt": "2026-12-22T15:00:10.749959Z"
+    },
+    {
+      "id": "70",
+      "label": "labor unions",
+      "slug": "labor-unions",
+      "publishedAt": "2023-11-02 21:15:42.684+00",
+      "createdAt": "2023-11-02T21:15:42.696Z",
+      "updatedAt": "2026-12-22T15:00:10.757584Z"
+    },
+    {
+      "id": "72",
+      "label": "extraterrestrial life",
+      "slug": "extraterrestrial-life",
+      "publishedAt": "2023-11-02 21:16:18.953+00",
+      "createdAt": "2023-11-02T21:16:18.973Z",
+      "updatedAt": "2026-12-22T15:00:10.765209Z"
+    },
+    {
+      "id": "73",
+      "label": "future predictions",
+      "slug": "future-predictions",
+      "publishedAt": "2023-11-02 21:16:19.621+00",
+      "updatedBy": 13,
+      "createdAt": "2023-11-02T21:16:19.645Z",
+      "updatedAt": "2026-12-22T15:00:10.7689Z",
+      "forceHide": true
+    }
+  ]
+}

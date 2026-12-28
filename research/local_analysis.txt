@@ -1,0 +1,151 @@
+{
+  "settled_rows": 517,
+  "settled_city_days": 47,
+  "settled_dates": [
+    "2026-12-22",
+    "2026-12-23",
+    "2026-12-24",
+    "2026-12-25",
+    "2026-12-26",
+    "2026-12-27"
+  ],
+  "settled_scan_rows_with_mid": 22695,
+  "scored_n": 22695,
+  "by_lead": {
+    ">48h": {
+      "n": 6674,
+      "brier_model": 0.0985393444084455,
+      "brier_market_mid": 0.06809382738987114,
+      "logloss_model": 0.33693840099253386,
+      "logloss_market_mid": 0.21470032688954563
+    },
+    "24-48h": {
+      "n": 9924,
+      "brier_model": 0.11241184035003238,
+      "brier_market_mid": 0.07222936190044336,
+      "logloss_model": 0.3796649007815976,
+      "logloss_market_mid": 0.22387109036785116
+    },
+    "12-24h": {
+      "n": 4143,
+      "brier_model": 0.14798301268831404,
+      "brier_market_mid": 0.07283377830074825,
+      "logloss_model": 0.5307490426667199,
+      "logloss_market_mid": 0.22503253099454182
+    },
+    "6-12h": {
+      "n": 1471,
+      "brier_model": 0.12723636140981986,
+      "brier_market_mid": 0.042335320020394286,
+      "logloss_model": 0.4229025026149999,
+      "logloss_market_mid": 0.14136812181443184
+    },
+    "0-6h": {
+      "n": 483,
+      "brier_model": 0.14089135458603388,
+      "brier_market_mid": 0.015844829710144927,
+      "logloss_model": 0.5199438573139985,
+      "logloss_market_mid": 0.06770222747022597
+    }
+  },
+  "overall": {
+    "n": 22695,
+    "brier_model": 0.1163928407879388,
+    "brier_market_mid": 0.0679859459572593,
+    "logloss_model": 0.4004686984700724,
+    "logloss_market_mid": 0.2127150976619924
+  },
+  "forecast_bias_n": 3761,
+  "bias_F": {
+    "n": 2921,
+    "mean_err_mu_minus_obs": -1.7313360150633346,
+    "mae": 2.8827259500171176,
+    "mean_sigma_final": 1.9962900632991767
+  },
+  "bias_C": {
+    "n": 840,
+    "mean_err_mu_minus_obs": -0.6536339285714285,
+    "mae": 0.8055654761904761,
+    "mean_sigma_final": 0.9189171087073805
+  },
+  "bias_by_lead": {
+    ">48h": {
+      "n": 839,
+      "mean_err": -1.538639749702026,
+      "mae": 2.892045589988081,
+      "mean_sigma": 2.154450011250951
+    },
+    "24-48h": {
+      "n": 1280,
+      "mean_err": -1.5175917968750001,
+      "mae": 2.423810546875,
+      "mean_sigma": 1.7685899592383514
+    },
+    "12-24h": {
+      "n": 776,
+      "mean_err": -1.4814545747422685,
+      "mae": 2.2727303479381447,
+      "mean_sigma": 1.5937625575420953
+    },
+    "6-12h": {
+      "n": 432,
+      "mean_err": -1.533799189814815,
+      "mae": 2.2293547453703706,
+      "mean_sigma": 1.5055804032595068
+    },
+    "0-6h": {
+      "n": 434,
+      "mean_err": -1.2917943548387099,
+      "mae": 1.9389256912442399,
+      "mean_sigma": 1.4850333181697795
+    }
+  },
+  "running_max_rows": 918,
+  "same_day_running_max_n": 787,
+  "same_day_mu_above_running_max": 1.9031766200762392,
+  "same_day_obs_minus_running_max": 3.318932655654384,
+  "same_day_warm_after_scan_count": 371,
+  "orders_n": 44,
+  "orders_filled": {
+    "n": 37,
+    "settled": 27,
+    "wins": 3,
+    "losses": 24,
+    "pnl": -12.05,
+    "cost": 31.05
+  },
+  "orders_unfilled": {
+    "n": 5,
+    "settled": 5,
+    "wins": 4,
+    "losses": 1,
+    "pnl": 17.16,
+    "cost": 5.84
+  },
+  "orders_open": {
+    "n": 2,
+    "settled": 0,
+    "wins": 0,
+    "losses": 0,
+    "pnl": 0,
+    "cost": 0
+  },
+  "unfilled_winners_note": {
+    "unfilled_winners": 4,
+    "unfilled_losers": 1,
+    "filled_wins": 3,
+    "filled_losses": 24
+  },
+  "arb_scan_rows": 581,
+  "arb_buy_yes_profitable": 0,
+  "arb_buy_no_profitable": 0,
+  "arb_buy_yes_profitable_depth5": 0,
+  "arb_buy_no_profitable_depth5": 0,
+  "arb_buy_yes_cost_min": 1.019,
+  "arb_buy_no_cost_min": 10.002,
+  "arb_sum_mids_min": 0.9055,
+  "arb_sum_mids_max": 1.325,
+  "arb_sum_mids_mean": 1.042975903614458,
+  "arb_best_yes_examples": [],
+  "arb_best_no_examples": []
+}

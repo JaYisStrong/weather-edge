@@ -1,0 +1,14 @@
+{
+  "meta": {
+    "url": "https://data-api.polymarket.com/v2/prices-history?token_id=1013378635505576756370534350060160571080958460393798478048838170667080744960&startTs=1797724800&endTs=1797900000&fidelity=60",
+    "status": 400,
+    "content_type": "application/json",
+    "fetched_utc": "2026-12-28T09:50:12Z"
+  },
+  "body": {
+    "error": "provide a time component: 'start' (with optional 'end'), 'interval', or 'as_of'",
+    "code": "invalid_request",
+    "retryable": false,
+    "trace_id": "b6d535e24d314c5db99fac5412007df3"
+  }
+}

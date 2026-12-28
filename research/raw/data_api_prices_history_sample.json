@@ -1,0 +1,45 @@
+{
+  "meta": {
+    "url": "https://data-api.polymarket.com/v2/prices-history?token_id=1013378635505576756370534350060160571080958460393798478048838170667080744960&interval=max",
+    "status": 200,
+    "params": {
+      "token_id": "1013378635505576756370534350060160571080958460393798478048838170667080744960",
+      "interval": "max"
+    }
+  },
+  "body": {
+    "data": [
+      {
+        "timestamp": 1797724800,
+        "price": 0.49,
+        "resolution_seconds": 43200
+      },
+      {
+        "timestamp": 1797768000,
+        "price": 0.0115,
+        "resolution_seconds": 43200
+      },
+      {
+        "timestamp": 1797811200,
+        "price": 0.0005,
+        "resolution_seconds": 43200
+      },
+      {
+        "timestamp": 1797837970,
+        "price": 0.0005,
+        "resolution_seconds": 0
+      },
+      {
+        "timestamp": 1797837971,
+        "price": 0.0,
+        "resolution_seconds": 0
+      }
+    ],
+    "pagination": {
+      "limit": 10000,
+      "offset": 0,
+      "has_more": false,
+      "next_cursor": null
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "meta": {
+    "url": "https://clob.polymarket.com/prices-history?market=1013378635505576756370534350060160571080958460393798478048838170667080744960&interval=max&fidelity=60",
+    "status": 410,
+    "headers": {
+      "date": "Mon, 28 Dec 2026 09:39:07 GMT",
+      "content-type": "application/json",
+      "content-length": "179",
+      "connection": "keep-alive",
+      "cache-control": "private, max-age=0, no-store, no-cache, must-revalidate, post-check=0, pre-check=0",
+      "expires": "Thu, 01 Jan 1970 00:00:01 GMT",
+      "referrer-policy": "same-origin",
+      "x-frame-options": "SAMEORIGIN",
+      "strict-transport-security": "max-age=7776000; includeSubDomains",
+      "speculation-rules": "\"/cdn-cgi/speculation\"",
+      "vary": "accept-encoding",
+      "set-cookie": "__cf_bm=98KHEhw.smXZTyxrgeTV8wFBhA6cTRD8Ln5nPVXX3XA-1798450747.4531693-1.0.1.1-ctYgGKw5H_68RD9Snlgc_kLwuJCIFYhyYp_mSSAEX9uORkmUPQfdO8Srp_Q3LiAh8YyQ75Tn9ppj9e9LnCzKYRdXPbKPVDbs3wIBj8U63uwKLug4Rk6IS8Df27FiTn7r; HttpOnly; SameSite=None; Partitioned; Secure; Path=/; Domain=polymarket.com; Expires=Mon, 28 Dec 2026 10:09:07 GMT",
+      "server": "cloudflare",
+      "cf-ray": "a70f98938eab8198-SIN"
+    }
+  },
+  "body": {
+    "error": "CLOB price history has been retired",
+    "migration": "https://data-api.polymarket.com/v2/prices-history",
+    "docs": "https://docs.polymarket.com/market-data/prices-order-books"
+  }
+}

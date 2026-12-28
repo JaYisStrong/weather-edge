@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "url": "https://clob.polymarket.com/book?token_id=1013378635505576756370534350060160571080958460393798478048838170667080744960",
+    "status": 404,
+    "headers": {
+      "date": "Mon, 28 Dec 2026 09:39:07 GMT",
+      "content-type": "application/json",
+      "transfer-encoding": "chunked",
+      "connection": "keep-alive",
+      "set-cookie": "__cf_bm=P76JOm_xKwEGqukiWdCkXgK91cjjaLjOT3lq8wFYeoM-1798450747.6110532-1.0.1.1-nw8ogDCw.mPBhJlvR7jNN5zF2RQRMrxuqilu9p.n6llJYN8tuOsVTG5QlbmQxsJmgdyHApm1lt98OMFUe67yAXolZlhk2Gw3cLTYipASgzmYqMNa0zLLMCBPLsTZZNQf; HttpOnly; SameSite=None; Partitioned; Secure; Path=/; Domain=polymarket.com; Expires=Mon, 28 Dec 2026 10:09:07 GMT",
+      "speculation-rules": "\"/cdn-cgi/speculation\"",
+      "vary": "Origin",
+      "cf-cache-status": "DYNAMIC",
+      "strict-transport-security": "max-age=7776000; includeSubDomains",
+      "content-encoding": "gzip",
+      "server": "cloudflare",
+      "cf-ray": "a70f98948f37a0c5-HKG"
+    }
+  },
+  "body": {
+    "error": "No orderbook exists for the requested token id"
+  }
+}

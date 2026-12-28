@@ -1,0 +1,16 @@
+{
+  "meta": {
+    "url": "https://data-api.polymarket.com/v2/prices-history?token_id=1013378635505576756370534350060160571080958460393798478048838170667080744960&interval=6h",
+    "status": 200,
+    "fetched": "2026-12-28T09:51:03Z"
+  },
+  "body": {
+    "data": [],
+    "pagination": {
+      "limit": 10000,
+      "offset": 0,
+      "has_more": false,
+      "next_cursor": null
+    }
+  }
+}

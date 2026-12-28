@@ -1,0 +1,10 @@
+{
+  "meta": {
+    "url": "https://api.open-meteo.com/v1/models",
+    "status": 404
+  },
+  "body": {
+    "error": true,
+    "reason": "Not Found"
+  }
+}
